@@ -92,6 +92,111 @@ Save MLS Map as a file
 ros2 action send_goal /ugv_nav4d_ros2/save_mls_map ugv_nav4d_ros2/action/SaveMLSMap filename:\ \'\'\
 ```
 
+## Robot-specific configuration
+
+No robot names are hard-coded; frames and topics are parameters with generic
+defaults. `config/params.yaml` carries the ARTER values, the Artemis 2 values
+live in `artemis2_launch/config/ugv_nav4d_artemis2_sim.yaml`.
+
+| Where | Parameter | Default | Artemis 2 |
+|---|---|---|---|
+| planner | `robot_frame` | `robot` | `artemis2/base_link` |
+| planner | `footprint_wheel_frames` | `[wheel_fl_link, wheel_fr_link, wheel_rl_link, wheel_rr_link]` | `[artemis2/FL_Wheel, artemis2/FR_Wheel, artemis2/RL_Wheel, artemis2/RR_Wheel]` |
+| planner | `footprint_extra_frames` | `[]` | `[artemis2/base_link]` |
+| planner | `operator_panel.controller_manager` | `/controller_manager` | `/artemis2/controller_manager` |
+| planner | `operator_panel.navigation_controllers` | `[]` (no switch) | `[artemis_multi_axles_steering_controller]` |
+| planner | `operator_panel.cmd_vel_topic` | `/cmd_vel` | `/artemis2/cmd_vel` |
+| follower | `robot_frame` | `base_link` | `artemis2/base_link` |
+| follower | `waypoint_photo_topic` | `/camera/image_raw/compressed` | robot camera topic |
+| bag recorder (`nav_bag_recorder`) | `extra_topics` | `[/cmd_vel, /odom]` | `[/artemis2/cmd_vel, /artemis2/odometry, /artemis2/rko_lio/odom]` |
+
+The `operator_panel.*` parameters are only *read* by the RViz operator panel
+(from the `/ugv_nav4d_ros2` node, retried until the planner answers), so they
+can be kept in the robot's planner config. The panel's controller group lists
+and switches the controllers of `<controller_manager>/list_controllers` and
+`<controller_manager>/switch_controller`; an empty `controller_manager`
+disables it, an empty `navigation_controllers` list disables the
+"Enable navigation set" button and the automatic activation on Execute/Resume.
+Keys of the same name in the panel's section of the `.rviz` file override the
+planner parameters (`navigation_controllers` is a comma-separated string there):
+
+```yaml
+- Class: ugv_nav4d_ros2::ugv_nav4d_ros2_operator_panel::OperatorPanel
+  Name: UGV Nav4D
+  controller_manager: /artemis2/controller_manager
+  navigation_controllers: artemis_multi_axles_steering_controller
+  cmd_vel_topic: /artemis2/cmd_vel
+```
+
+`ugv_nav4d.launch.py` passes `main_param_file` to the bag recorder, so its
+`extra_topics` go into a `nav_bag_recorder:` section of the same file. The
+Jump-To-Robot tool's frame defaults to `base_link` (tool property). The bench
+scripts `posture_publisher.py` (parameters `base_frame`, `wheel_frames`,
+`tool_frame`) and `test_footprint_adaptation.py` (reads `robot_frame` and the
+`footprint_*_frames` from the planner) follow the same rule.
+
+## Goal snapping
+
+Goals (`/ugv_nav4d_ros2/goal_pose`) and added waypoints
+(`/ugv_nav4d_ros2/add_waypoint`) are always moved in z onto the drivable patch
+of their grid cell. With `goal_snap_radius` > 0 a pose whose cell has no
+TRAVERSABLE / PARTIALLY_TRAVERSABLE patch (or is not mapped) is also moved in
+XY to the nearest drivable cell within that radius, if
+
+- its ground lies within `goal_snap_z_tolerance` (default 1.0 m) of the
+  requested ground height (same level; no jumping onto a bridge or floor
+  above), and
+- its allowed orientations (footprint/slope checked by the traversability
+  generator) contain the requested heading.
+
+The move is logged and appended to the planner status, e.g.
+`Planning... (Goal moved 1.20 m from (x, y) to the nearest drivable cell (x', y'))`
+and `3 waypoint(s) queued (Waypoint moved ...)`. Default 0.0 = off (previous
+behaviour); recommended for Artemis 2: `goal_snap_radius: 2.0`.
+
+## Partner / mission goal import
+
+`mission_goal_import.py` brings goals from another frame (a mission or
+partner map frame) into the planner:
+
+```
+# server: PoseArray topic + file service, results on a latched topic
+ros2 run ugv_nav4d_ros2 mission_goal_import.py --ros-args -p source_frame:=partner_map
+ros2 topic pub --once /mission_goal_import/goals geometry_msgs/msg/PoseArray "{header: {frame_id: partner_map}, poses: [...]}"
+ros2 service call /mission_goal_import/import_file ugv_nav4d_ros2/srv/MissionFile "{filename: /path/goals.csv}"
+ros2 topic echo /mission_goal_import/results   # JSON: accepted / rejected (+ reasons) / warnings
+
+# one shot (exit code 0 = all accepted, 1 = some rejected/push failed, 2 = none accepted)
+ros2 run ugv_nav4d_ros2 mission_goal_import.py --file goals.yaml --frame partner_map --clear
+ros2 run ugv_nav4d_ros2 mission_goal_import.py --file goals.csv --dry-run
+ros2 run ugv_nav4d_ros2 mission_goal_import.py --file goals.csv --no-push --mission-out /opt/workspace/missions/partner.txt
+```
+
+Goal files: CSV `x, y[, z][, yaw][, label]` per line (or a header row naming
+`x,y,z,yaw,yaw_deg,label`), or YAML (a list of `{x, y, z?, yaw?, yaw_deg?,
+label?}` / `[x, y, z?, yaw?, label?]`, optionally wrapped as
+`{frame_id: F, goals: [...]}`). `z` is the ground height in the source frame;
+without it the height comes from the traversability map. Goals without a yaw
+face the next goal (`default_yaw_mode: next`) or 0 (`zero`). PoseArray z is
+ignored unless `pose_array_use_z` is true; an all-zero quaternion means "no
+yaw".
+
+Each goal is transformed into the planner frame (`target_frame`, default the
+planner's `world_frame`) via TF, or with `transform_mode: static` /
+`tf_then_static` by `p = R(static_yaw) * p_src + static_offset`. It is then
+validated: finite numbers; inside the trav map (`/ugv_nav4d_ros2/trav_map`, a
+mapped cell within `map_tolerance`; a given z must match a surface within
+`level_tolerance`); not in an active KEEP_OUT zone of
+`/ugv_nav4d_ros2/operational_zones` (same level band as the planner). Goals
+off drivable ground are accepted with a warning (the planner's
+`goal_snap_radius` moves them) unless `require_drivable` is true. Accepted
+goals are pushed one at a time to `/ugv_nav4d_ros2/add_waypoint` (confirmed
+via `/ugv_nav4d_ros2/waypoint_poses`; `clear_queue_first` calls
+`clear_waypoints` first; `push_to_queue: false` disables) at ground z +
+`distToGround`, and/or written to `mission_file_out` in the
+`UGV_NAV4D_MISSION_V2` format including the planner's current zones
+(`mission_include_zones`), loadable with `/ugv_nav4d_ros2/load_mission`.
+
 ## Bug Reports
 
 To search for bugs or report them, please use GitHubs [Issue-Tracker](https://github.com/dfki-ric/ugv_nav4d_ros2/issues
