@@ -6,6 +6,7 @@
 #include <atomic>
 #include <mutex>
 #include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #include <rclcpp/rclcpp.hpp>
@@ -209,6 +210,58 @@ private:
     /** Hard safety margin around zone obstacle cells, mirroring the radius logic
      *  of TraversabilityGenerator3d::inflateObstacles(). Returns inflated count. */
     size_t inflateZoneObstacles(const std::vector<traversability_generator3d::TravGenNode*>& seeds);
+
+    // Live obstacle updates on top of a file-loaded MLS (live_map_updates).
+    // Scans are processed at live_map_rate; mode "overlay" (default) marks
+    // persistent obstacle evidence directly on the existing trav map (no
+    // re-expansion), mode "merge" merges the scans into the MLS and re-runs
+    // the full traversability expansion.
+    void setupLiveMapUpdates();
+    void liveCloudCallback(size_t slot, const sensor_msgs::msg::PointCloud2::SharedPtr msg);
+    void liveMapTick();
+    size_t collectLivePoints(std::vector<Eigen::Vector3d>& points);
+    void liveOverlayUpdate(const std::vector<Eigen::Vector3d>& points);
+    void liveMergeUpdate(const std::vector<Eigen::Vector3d>& points);
+    void liveMergeRegenerate();
+    // Restore all trav nodes the overlay changed to their original state.
+    void restoreLiveOverlay();
+    // Paint the confirmed live obstacles (+ footprint rim) onto the current
+    // trav map; returns the number of changed nodes.
+    size_t applyLiveOverlay();
+    // Forget the overlay snapshot without restoring (the nodes are about to be
+    // deleted by a trav map rebuild).
+    void dropLiveOverlaySnapshot();
+    void publishLiveMapStatus(const std::string& text);
+    struct LiveCell {
+        int ix = 0;
+        int iy = 0;
+        double ground_z = 0.0;
+        int hits = 0;            // consecutive updates with obstacle evidence
+        int free = 0;            // consecutive updates observed free (confirmed cells)
+        bool confirmed = false;
+        double min_x = 0.0, min_y = 0.0, max_x = 0.0, max_y = 0.0;  // obstacle points (world XY)
+    };
+    struct LiveNodeSnapshot {
+        maps::grid::TraversabilityNodeBase::TYPE type;
+        traversability_generator3d::NodeType node_type;
+        traversability_generator3d::ObstacleCause cause;
+        std::vector<base::AngleSegment> allowed;
+    };
+    std::vector<rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr> live_cloud_subscriptions_;
+    std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> live_clouds_;
+    std::vector<bool> live_cloud_fresh_;
+    rclcpp::TimerBase::SharedPtr live_map_timer_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr live_map_status_publisher_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr clear_live_obstacles_service_;
+    std::unordered_map<uint64_t, LiveCell> live_cells_;
+    std::unordered_map<traversability_generator3d::TravGenNode*, LiveNodeSnapshot> live_overlay_snapshot_;
+    std::unordered_map<uint64_t, int> live_voxel_hits_;  // merge mode persistence filter
+    std::mutex live_cloud_mutex_;
+    // merge mode: points are merged every tick, the (expensive) full trav
+    // expansion runs at most every live_map_merge_period seconds.
+    bool live_merge_dirty_ = false;
+    size_t live_merge_pending_points_ = 0;
+    std::chrono::steady_clock::time_point live_last_regen_{};
     /** @p added_zone enables the incremental fast path: a newly added zone is
      *  painted onto the existing map without the full configurePlanner rebuild. */
     void onForbiddenZonesChanged(bool planning_graph_changed,

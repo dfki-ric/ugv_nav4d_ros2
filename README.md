@@ -197,6 +197,64 @@ via `/ugv_nav4d_ros2/waypoint_poses`; `clear_queue_first` calls
 `UGV_NAV4D_MISSION_V2` format including the planner's current zones
 (`mission_include_zones`), loadable with `/ugv_nav4d_ros2/load_mission`.
 
+## Live obstacle updates on a file-loaded map
+
+With `load_mls_from_file: true` the a-priori map (e.g. a partner's survey PLY)
+never changes, so obstacles that differ from reality (walls reaching further
+into a corridor, new objects) are planned through again and again. With
+`live_map_updates: true` the planner additionally consumes live scans from
+`live_map_topics` (PointCloud2, any frame; transformed via TF at the scan
+stamp), only points within `live_map_radius` of the robot and outside its own
+footprint (+ `live_map_robot_margin`), processed at `live_map_rate` Hz and
+skipped while planning/rebuilding.
+
+`live_map_mode: overlay` (default, recommended) classifies each point against
+the existing trav map: its ground is the highest trav node at or below it;
+points between `live_map_obstacle_height` (<= 0: `maxStepHeight`) and
+`robotHeight` above that ground are obstacle evidence, points within
+`live_map_ground_tolerance` of it are free-ground evidence. A cell with at
+least `live_map_min_points` obstacle points in `live_map_confirm_count`
+consecutive updates becomes OBSTACLE, and the drivable nodes around it get
+their headings re-checked against the robot footprint
+(`robotSizeX/Y`, `footprintOffsetX`, `numYawSamples`) -> PARTIALLY_TRAVERSABLE
+or INFLATED_OBSTACLE, like the generator's own obstacle rim. There is no
+re-expansion, so the cost does not depend on the map size. Behaviour:
+
+- Moving people/vehicles do not accumulate (consecutive confirmation); the
+  local costmap handles dynamic obstacles.
+- A confirmed cell seen as free ground (no obstacle points) in
+  `live_map_clear_count` consecutive updates is cleared again. Cells not seen
+  keep their state.
+- Only cells that are drivable in the a-priori trav map are changed; a-priori
+  obstacles are never cleared and unmapped cells are not added (use a
+  TRAVERSABLE zone / regenerate for those).
+- The overlay keeps the original node state, survives trav map rebuilds (zones,
+  footprint updates, regenerate) and is removed with
+  `ros2 service call /ugv_nav4d_ros2/clear_live_obstacles std_srvs/srv/Trigger`.
+- Every change re-validates the pending/executing route: a route that now
+  crosses an obstacle sets `/ugv_nav4d_ros2/route_valid` false and the mission
+  status to PAUSED "Remaining route is no longer traversable; replan required".
+- `/ugv_nav4d_ros2/live_map_status` (String) reports every update.
+
+`live_map_mode: merge` merges points of voxels seen in `live_map_confirm_count`
+consecutive updates into the MLS (adds evidence only, never removes a-priori
+patches) and refreshes the trav map by a FULL expansion at most every
+`live_map_merge_period` s. The planner is blocked during that expansion, so
+it is only usable on small maps.
+
+Measured on Langenaltheim (833 x 617 cells, 100k trav patches, Artemis 2
+config, sim running on the same machine): full trav expansion 20-50 s (the
+reason the overlay exists); overlay update with a 6k-point scan: classify ~1 ms,
+overlay apply < 1 ms (12 cells / 80 nodes), planner map update 0.2-0.4 s,
+trav map publish 0.1-0.2 s; merge mode: MLS merge 1 ms + full expansion 46-53 s.
+
+Recommended for Artemis 2 (sim): `live_map_updates: true`,
+`live_map_topics: ["/ground_segmentation/obstacle_points", "/ground_segmentation/ground_points"]`
+(GSeg3D, frame `artemis2/base_link`; ground points provide the clearing
+evidence) or `["/artemis2/velodyne/points"]` (frame `artemis2/velodyne`),
+`live_map_radius: 15.0`, `live_map_rate: 1.0`, `live_map_confirm_count: 2`,
+`live_map_clear_count: 3`.
+
 ## Bug Reports
 
 To search for bugs or report them, please use GitHubs [Issue-Tracker](https://github.com/dfki-ric/ugv_nav4d_ros2/issues
