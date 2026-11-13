@@ -11,6 +11,8 @@
 #include <QTimer>
 #include <controller_manager_msgs/srv/list_controllers.hpp>
 #include <controller_manager_msgs/srv/switch_controller.hpp>
+#include <nav2_msgs/action/navigate_through_poses.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
 
 #include "ugv_nav4d_ros2/srv/edit_waypoint.hpp"
 #include "ugv_nav4d_ros2/srv/set_fill_plane.hpp"
@@ -35,6 +37,7 @@ class QLabel;
 class QComboBox;
 class QPushButton;
 class QDoubleSpinBox;
+class QFrame;
 class QSpinBox;
 
 namespace ugv_nav4d_ros2
@@ -87,6 +90,8 @@ private Q_SLOTS:
     void onRegenerateMaps();
     void onSaveMission();
     void onLoadMission();
+    void onStartBtMission();
+    void onAbortBtMission();
 
 private:
     void onFillPlane();
@@ -109,6 +114,17 @@ private:
     void applyNavigationControllers(const QStringList& controllers);
     void applyCmdVelTopic(const QString& topic);
     void requestPanelParameters();
+    // Optional robot readiness / escalation / mission-BT section (RViz config
+    // keys readiness_topic, escalation_topic, enable_bt_mission,
+    // bt_mission_action). Empty topic / false = hidden, so robots without
+    // these components see the panel unchanged.
+    void applyReadinessTopic(const QString& topic);
+    void applyEscalationTopic(const QString& topic);
+    void applyBtMission(bool enabled, const QString& action_name);
+    void showRobotReadiness(const QByteArray& json);
+    void showEscalation(const QByteArray& json);
+    void checkRobotReadinessAge();
+    void updateBtButtons();
     void waitForRecoveryStop(int attempts_remaining);
     void requestNativeRecovery();
     void finishRecovery(const QString& status);
@@ -267,6 +283,38 @@ private:
     uint8_t execution_state_{ugv_nav4d_ros2::msg::MissionStatus::IDLE};
     bool execution_can_resume_{false};
     bool recovery_in_progress_{false};
+
+    // Robot readiness (std_msgs/String JSON {"ready", "level", "problems",
+    // "statuses"}), the latest mission escalation (JSON {"problem",
+    // "details", "tried", "robot_pose", ...}) and start / abort of a
+    // NavigateThroughPoses mission (e.g. a Nav2 bt_navigator mission tree)
+    // through the queued waypoints.
+    using NavigateThroughPoses = nav2_msgs::action::NavigateThroughPoses;
+    QLabel* robot_ready_label_{nullptr};
+    QLabel* robot_ready_reasons_label_{nullptr};
+    QFrame* escalation_frame_{nullptr};
+    QLabel* escalation_label_{nullptr};
+    QPushButton* escalation_ack_button_{nullptr};
+    QWidget* bt_row_{nullptr};
+    QPushButton* bt_start_button_{nullptr};
+    QPushButton* bt_abort_button_{nullptr};
+    QLabel* bt_status_label_{nullptr};
+    QTimer* robot_readiness_timer_{nullptr};
+    QString readiness_topic_;
+    QString escalation_topic_;
+    bool bt_mission_enabled_{false};
+    QString bt_action_name_{"/navigate_through_poses"};
+    bool robot_readiness_received_{false};
+    bool robot_ready_{false};
+    qint64 robot_readiness_rx_ms_{0};
+    double escalation_acknowledged_stamp_{-1.0};
+    double escalation_shown_stamp_{-1.0};
+    geometry_msgs::msg::PoseArray waypoint_queue_;
+    bool bt_goal_active_{false};
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_readiness_sub_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr escalation_sub_;
+    rclcpp_action::Client<NavigateThroughPoses>::SharedPtr bt_client_;
+    rclcpp_action::ClientGoalHandle<NavigateThroughPoses>::SharedPtr bt_goal_handle_;
 };
 
 } // namespace ugv_nav4d_ros2_operator_panel

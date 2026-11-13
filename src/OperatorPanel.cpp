@@ -10,6 +10,11 @@
 #include <QPointer>
 #include <QFileInfo>
 #include <QComboBox>
+#include <QDateTime>
+#include <QFrame>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QPair>
 #include <QScrollArea>
 #include <QVector>
@@ -487,6 +492,63 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     auto* pause_resume_row = new QVBoxLayout;
     pause_resume_row->setContentsMargins(0, 0, 0, 0);
     pause_resume_row->setSpacing(2);
+
+    // Robot readiness banner, latest escalation and mission-BT start/abort:
+    // pinned above Pause so they are always in view. All hidden until the
+    // RViz config names a topic / enables the BT buttons (see load()).
+    robot_ready_label_ = new QLabel("READINESS: waiting");
+    robot_ready_label_->setAlignment(Qt::AlignCenter);
+    robot_ready_label_->setMinimumHeight(44);
+    robot_ready_label_->setStyleSheet(
+        "QLabel { font-weight: bold; font-size: 20px; background-color: #4a4a4a; color: white; }");
+    robot_ready_label_->setVisible(false);
+    robot_ready_reasons_label_ = new QLabel;
+    robot_ready_reasons_label_->setWordWrap(true);
+    robot_ready_reasons_label_->setMaximumHeight(140);
+    robot_ready_reasons_label_->setVisible(false);
+    escalation_frame_ = new QFrame;
+    escalation_frame_->setStyleSheet(
+        "QFrame { background-color: #b71c1c; border-radius: 4px; }"
+        "QLabel { color: white; background-color: transparent; }");
+    auto* escalation_layout = new QVBoxLayout;
+    escalation_layout->setContentsMargins(6, 4, 6, 4);
+    escalation_label_ = new QLabel;
+    escalation_label_->setWordWrap(true);
+    escalation_label_->setTextFormat(Qt::RichText);
+    escalation_ack_button_ = new QPushButton("Acknowledge (hide)");
+    escalation_ack_button_->setToolTip(
+        "Hide this escalation. A new escalation shows the box again.\n"
+        "The rover stays stopped until a mission is started again.");
+    escalation_layout->addWidget(escalation_label_);
+    escalation_layout->addWidget(escalation_ack_button_);
+    escalation_frame_->setLayout(escalation_layout);
+    escalation_frame_->setVisible(false);
+    bt_row_ = new QWidget;
+    auto* bt_layout = new QGridLayout;
+    bt_layout->setContentsMargins(0, 0, 0, 0);
+    bt_layout->setSpacing(2);
+    bt_start_button_ = new QPushButton("Start mission (BT)");
+    bt_start_button_->setMinimumHeight(44);
+    bt_start_button_->setStyleSheet(
+        "QPushButton { font-weight: bold; font-size: 15px; background-color: #2e7d32; color: white; }"
+        "QPushButton:disabled { background-color: #4a4a4a; color: #9e9e9e; }");
+    bt_abort_button_ = new QPushButton("Abort mission (BT)");
+    bt_abort_button_->setMinimumHeight(44);
+    bt_abort_button_->setStyleSheet(
+        "QPushButton { font-weight: bold; font-size: 15px; background-color: #b71c1c; color: white; }"
+        "QPushButton:disabled { background-color: #4a4a4a; color: #9e9e9e; }");
+    bt_abort_button_->setToolTip("Cancel the running mission: the mission tree halts and the rover stops.");
+    bt_status_label_ = new QLabel("Mission (BT): idle");
+    bt_status_label_->setWordWrap(true);
+    bt_layout->addWidget(bt_start_button_, 0, 0);
+    bt_layout->addWidget(bt_abort_button_, 0, 1);
+    bt_layout->addWidget(bt_status_label_, 1, 0, 1, 2);
+    bt_row_->setLayout(bt_layout);
+    bt_row_->setVisible(false);
+    pause_resume_row->addWidget(robot_ready_label_);
+    pause_resume_row->addWidget(robot_ready_reasons_label_);
+    pause_resume_row->addWidget(escalation_frame_);
+    pause_resume_row->addWidget(bt_row_);
     pause_resume_row->addWidget(pause_button_);
     pause_resume_row->addWidget(resume_button_);
     pause_resume_row->addWidget(execute_path_button_);
@@ -615,6 +677,17 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     connect(update_footprint_button_, &QPushButton::clicked, this, [this]() {
         callTrigger(update_footprint_client_, "Update footprint");
     });
+    connect(bt_start_button_, &QPushButton::clicked, this, &OperatorPanel::onStartBtMission);
+    connect(bt_abort_button_, &QPushButton::clicked, this, &OperatorPanel::onAbortBtMission);
+    connect(escalation_ack_button_, &QPushButton::clicked, this, [this]() {
+        escalation_acknowledged_stamp_ = escalation_shown_stamp_;
+        escalation_frame_->setVisible(false);
+    });
+    // A latched readiness message stays on screen when its publisher dies;
+    // mark it stale after a few seconds without an update.
+    robot_readiness_timer_ = new QTimer(this);
+    connect(robot_readiness_timer_, &QTimer::timeout, this, &OperatorPanel::checkRobotReadinessAge);
+    robot_readiness_timer_->start(1000);
     connect(save_mission_button_, &QPushButton::clicked, this, &OperatorPanel::onSaveMission);
     connect(load_mission_button_, &QPushButton::clicked, this, &OperatorPanel::onLoadMission);
     connect(refresh_controllers_button_, &QPushButton::clicked, this,
@@ -773,7 +846,8 @@ void OperatorPanel::onInitialize()
         [this](const geometry_msgs::msg::PoseArray::SharedPtr msg)
         {
             const int count = static_cast<int>(msg->poses.size());
-            QMetaObject::invokeMethod(this, [this, count]() {
+            QMetaObject::invokeMethod(this, [this, count, queue = *msg]() {
+                waypoint_queue_ = queue;
                 // Only meaningful for waypoint routes: no queue, no toggle.
                 pause_at_wp_check_->setEnabled(count > 0);
                 if (count == 0){
@@ -789,6 +863,7 @@ void OperatorPanel::onInitialize()
                 // actions are meaningful at all.
                 waypoint_count_ = count;
                 updateExecuteEnabled();
+                updateBtButtons();
             }, Qt::QueuedConnection);
         });
     pause_at_wp_state_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
@@ -926,6 +1001,9 @@ void OperatorPanel::onInitialize()
 
     applyControllerManager(controller_manager_);
     applyNavigationControllers(navigation_controllers_);
+    applyReadinessTopic(readiness_topic_);
+    applyEscalationTopic(escalation_topic_);
+    applyBtMission(bt_mission_enabled_, bt_action_name_);
     // Controllers are queried ON DEMAND only (Refresh button, and after a
     // switch request): a periodic ListControllers poll would cost a service
     // round-trip over the WiFi hop every few seconds for information the
@@ -1375,6 +1453,24 @@ void OperatorPanel::save(rviz_common::Config config) const
     {
         config.mapSetValue("cmd_vel_topic", cmd_vel_topic_);
     }
+    // Optional sections: only written when in use, so configs of robots
+    // without them stay unchanged.
+    if (!readiness_topic_.isEmpty())
+    {
+        config.mapSetValue("readiness_topic", readiness_topic_);
+    }
+    if (!escalation_topic_.isEmpty())
+    {
+        config.mapSetValue("escalation_topic", escalation_topic_);
+    }
+    if (bt_mission_enabled_)
+    {
+        config.mapSetValue("enable_bt_mission", true);
+    }
+    if (bt_action_name_ != "/navigate_through_poses")
+    {
+        config.mapSetValue("bt_mission_action", bt_action_name_);
+    }
     rviz_common::Config checks = config.mapMakeChild("gating_checks");
     for (auto it = readiness_checks_.cbegin(); it != readiness_checks_.cend(); ++it)
     {
@@ -1404,6 +1500,21 @@ void OperatorPanel::load(const rviz_common::Config& config)
     {
         cmd_vel_topic_from_config_ = true;
         applyCmdVelTopic(value);
+    }
+    if (config.mapGetString("readiness_topic", &value))
+    {
+        applyReadinessTopic(value);
+    }
+    if (config.mapGetString("escalation_topic", &value))
+    {
+        applyEscalationTopic(value);
+    }
+    bool bt_enabled = false;
+    QString bt_action = bt_action_name_;
+    config.mapGetString("bt_mission_action", &bt_action);
+    if (config.mapGetBool("enable_bt_mission", &bt_enabled) || bt_action != bt_action_name_)
+    {
+        applyBtMission(bt_enabled, bt_action);
     }
     const rviz_common::Config checks = config.mapGetChild("gating_checks");
     if (!checks.isValid())
@@ -2067,6 +2178,391 @@ void OperatorPanel::onLoadMission()
     }
     last_mission_dir_ = QFileInfo(file).absolutePath();
     callMissionFile(load_mission_client_, file, "Load mission");
+}
+
+// ---------------------------------------------------------------------------
+// Robot readiness, mission escalation and mission-BT start/abort (optional)
+// ---------------------------------------------------------------------------
+
+namespace
+{
+// What the operator can do, per escalation problem code of the Artemis 2
+// mission tree (artemis2_bt). An escalation may carry its own "hint" field,
+// which wins; unknown codes get the generic text.
+QString escalationHint(const QString& problem)
+{
+    static const QMap<QString, QString> hints = {
+        {"LIDAR_LOST", "Lidar data missing or too slow. Check the lidar (power, cable, driver), "
+                       "wait for READY, then start the mission again."},
+        {"ATTITUDE_UNSAFE", "Rover tilted beyond the stop limit. Inspect it on site, drive it to "
+                            "level ground by joystick, then start the mission again."},
+        {"ODOMETRY_FAILED", "Lidar odometry unhealthy (jumps / no data). Keep the rover standing; "
+                            "check lidar and IMU, restart the localization if it does not recover, "
+                            "then start the mission again."},
+        {"LOCALIZATION_LOST", "No trustworthy map pose. Check the partner pose stream and the scan "
+                              "against the map in RViz; wait for READY, then start the mission again."},
+        {"LOCALIZATION_DISAGREEMENT", "Partner pose and map localization disagree. Check in RViz which "
+                                      "is right (scan vs. map); fix the partner pose or set the pose with "
+                                      "2D Pose Estimate, then start the mission again."},
+        {"LOCALIZATION_CORRECTION", "A large pose correction could not be applied. Let the rover stand "
+                                    "for a few seconds; when READY, start the mission again (it replans)."},
+        {"MISSION_FAILED", "Route could not be planned or driven after the automatic recoveries. "
+                           "Read the details; move or delete the goal/waypoint, edit keep-out zones, or "
+                           "drive the rover free by joystick, then start the mission again."},
+    };
+    return hints.value(problem, "See the runbook (escalations) for this problem.");
+}
+}  // namespace
+
+void OperatorPanel::applyReadinessTopic(const QString& topic)
+{
+    readiness_topic_ = topic.trimmed();
+    robot_readiness_received_ = false;
+    robot_ready_ = false;
+    robot_readiness_sub_.reset();
+    const bool shown = !readiness_topic_.isEmpty();
+    robot_ready_label_->setVisible(shown);
+    robot_ready_reasons_label_->setVisible(shown);
+    robot_ready_label_->setText("READINESS: waiting");
+    robot_ready_label_->setStyleSheet(
+        "QLabel { font-weight: bold; font-size: 20px; background-color: #4a4a4a; color: white; }");
+    robot_ready_label_->setToolTip(QString("Readiness from %1").arg(readiness_topic_));
+    robot_ready_reasons_label_->setText(QString("(no message on %1 yet)").arg(readiness_topic_));
+    updateBtButtons();
+    if (!node_ || !shown)
+    {
+        return;
+    }
+    try
+    {
+        robot_readiness_sub_ = node_->create_subscription<std_msgs::msg::String>(
+            readiness_topic_.toStdString(), rclcpp::QoS(1).transient_local(),
+            [this](const std_msgs::msg::String::SharedPtr msg)
+            {
+                const QByteArray json = QByteArray::fromStdString(msg->data);
+                QMetaObject::invokeMethod(this, [this, json]() { showRobotReadiness(json); },
+                                          Qt::QueuedConnection);
+            });
+    }
+    catch (const std::exception& e)
+    {
+        robot_ready_reasons_label_->setText(
+            QString("Invalid readiness_topic \"%1\": %2").arg(readiness_topic_, e.what()));
+    }
+}
+
+void OperatorPanel::showRobotReadiness(const QByteArray& json)
+{
+    const QJsonObject obj = QJsonDocument::fromJson(json).object();
+    if (obj.isEmpty() || !obj.contains("ready"))
+    {
+        return;
+    }
+    robot_readiness_received_ = true;
+    robot_readiness_rx_ms_ = QDateTime::currentMSecsSinceEpoch();
+    robot_ready_ = obj.value("ready").toBool(false);
+    const QString level = obj.value("level").toString();
+    QStringList problems;
+    for (const auto& value : obj.value("problems").toArray())
+    {
+        problems << value.toString();
+    }
+    robot_ready_label_->setText(robot_ready_
+        ? (level == "OK" ? QString("READY") : QString("READY (warnings)"))
+        : QString("NOT READY"));
+    robot_ready_label_->setStyleSheet(robot_ready_
+        ? "QLabel { font-weight: bold; font-size: 20px; background-color: #2e7d32; color: white; }"
+        : "QLabel { font-weight: bold; font-size: 20px; background-color: #c62828; color: white; }");
+    robot_ready_reasons_label_->setText(problems.isEmpty()
+        ? QString("All checks OK")
+        : QString::fromUtf8("• ") + problems.join(QString::fromUtf8("\n• ")));
+    robot_ready_reasons_label_->setStyleSheet(robot_ready_
+        ? (problems.isEmpty() ? "QLabel { color: #2e7d32; }" : "QLabel { color: #ef6c00; }")
+        : "QLabel { color: #c62828; font-weight: bold; }");
+    QStringList all;
+    const QJsonObject statuses = obj.value("statuses").toObject();
+    for (auto it = statuses.begin(); it != statuses.end(); ++it)
+    {
+        const QJsonObject status = it.value().toObject();
+        all << QString("%1  %2: %3").arg(status.value("level").toString(), -5)
+                   .arg(it.key(), status.value("message").toString());
+    }
+    robot_ready_reasons_label_->setToolTip(all.join('\n'));
+    updateBtButtons();
+}
+
+void OperatorPanel::checkRobotReadinessAge()
+{
+    if (readiness_topic_.isEmpty() || !robot_readiness_received_)
+    {
+        return;
+    }
+    const double age = (QDateTime::currentMSecsSinceEpoch() - robot_readiness_rx_ms_) / 1000.0;
+    if (age < 5.0)
+    {
+        return;
+    }
+    robot_ready_ = false;
+    robot_ready_label_->setText("NOT READY");
+    robot_ready_label_->setStyleSheet(
+        "QLabel { font-weight: bold; font-size: 20px; background-color: #c62828; color: white; }");
+    robot_ready_reasons_label_->setText(
+        QString::fromUtf8("• ") +
+        QString("no readiness update for %1 s (%2): monitoring not running or link lost")
+            .arg(age, 0, 'f', 0).arg(readiness_topic_));
+    robot_ready_reasons_label_->setStyleSheet("QLabel { color: #c62828; font-weight: bold; }");
+    updateBtButtons();
+}
+
+void OperatorPanel::applyEscalationTopic(const QString& topic)
+{
+    escalation_topic_ = topic.trimmed();
+    escalation_sub_.reset();
+    escalation_frame_->setVisible(false);
+    if (!node_ || escalation_topic_.isEmpty())
+    {
+        return;
+    }
+    try
+    {
+        // The mission tree latches its escalations (transient local)
+        escalation_sub_ = node_->create_subscription<std_msgs::msg::String>(
+            escalation_topic_.toStdString(), rclcpp::QoS(10).reliable().transient_local(),
+            [this](const std_msgs::msg::String::SharedPtr msg)
+            {
+                const QByteArray json = QByteArray::fromStdString(msg->data);
+                QMetaObject::invokeMethod(this, [this, json]() { showEscalation(json); },
+                                          Qt::QueuedConnection);
+            });
+    }
+    catch (const std::exception& e)
+    {
+        setStatusText(QString("Invalid escalation_topic \"%1\": %2").arg(escalation_topic_, e.what()));
+    }
+}
+
+void OperatorPanel::showEscalation(const QByteArray& json)
+{
+    const QJsonObject obj = QJsonDocument::fromJson(json).object();
+    const QString problem = obj.value("problem").toString();
+    if (problem.isEmpty())
+    {
+        return;
+    }
+    const double stamp = obj.value("stamp").toDouble(0.0);
+    // the latched backlog arrives oldest first, so the last one shown is the
+    // latest; an acknowledged one stays hidden (e.g. after an RViz restart
+    // of the subscription)
+    if (stamp == escalation_acknowledged_stamp_)
+    {
+        return;
+    }
+    escalation_shown_stamp_ = stamp;
+    QString where = "unknown";
+    const QJsonObject pose = obj.value("robot_pose").toObject();
+    if (!pose.isEmpty())
+    {
+        where = QString("x %1, y %2 (%3)")
+            .arg(pose.value("x").toDouble(), 0, 'f', 1)
+            .arg(pose.value("y").toDouble(), 0, 'f', 1)
+            .arg(pose.value("frame").toString().toHtmlEscaped());
+    }
+    QString when;
+    if (stamp > 0.0 && node_)
+    {
+        const double age = node_->now().seconds() - stamp;
+        if (age >= 0.0 && age < 86400.0)
+        {
+            when = QString(" (%1 s ago)").arg(age, 0, 'f', 0);
+        }
+    }
+    QString hint = obj.value("hint").toString();
+    if (hint.isEmpty())
+    {
+        hint = escalationHint(problem);
+    }
+    const QString tried = obj.value("tried").toString();
+    escalation_label_->setText(
+        QString("<b style='font-size:16px'>ESCALATION: %1</b>%2<br>"
+                "<b>Details:</b> %3<br><b>Tried:</b> %4<br><b>Where:</b> %5<br>"
+                "<b>What to do:</b> %6")
+            .arg(problem.toHtmlEscaped(), when,
+                 obj.value("details").toString().toHtmlEscaped(),
+                 tried.isEmpty() ? QString("nothing (no automatic recovery)") : tried.toHtmlEscaped(),
+                 where, hint.toHtmlEscaped()));
+    escalation_label_->setToolTip(QString::fromUtf8(json));
+    escalation_frame_->setVisible(true);
+}
+
+void OperatorPanel::applyBtMission(bool enabled, const QString& action_name)
+{
+    bt_mission_enabled_ = enabled;
+    bt_action_name_ = action_name.trimmed().isEmpty() ? QString("/navigate_through_poses")
+                                                      : action_name.trimmed();
+    bt_row_->setVisible(enabled);
+    if (!node_)
+    {
+        return;
+    }
+    bt_goal_handle_.reset();
+    bt_goal_active_ = false;
+    bt_client_.reset();
+    if (enabled)
+    {
+        try
+        {
+            bt_client_ = rclcpp_action::create_client<NavigateThroughPoses>(
+                node_, bt_action_name_.toStdString());
+        }
+        catch (const std::exception& e)
+        {
+            bt_status_label_->setText(
+                QString("Mission (BT): invalid action \"%1\": %2").arg(bt_action_name_, e.what()));
+        }
+    }
+    updateBtButtons();
+}
+
+void OperatorPanel::updateBtButtons()
+{
+    if (!bt_start_button_ || !bt_mission_enabled_)
+    {
+        return;
+    }
+    const bool readiness_ok = readiness_topic_.isEmpty() || robot_ready_;
+    const bool start_ok = bt_client_ && !bt_goal_active_ && waypoint_count_ > 0 && readiness_ok;
+    bt_start_button_->setEnabled(start_ok);
+    bt_start_button_->setToolTip(
+        bt_goal_active_ ? "A mission started from this panel is running; abort it first."
+        : waypoint_count_ == 0 ? "Queue waypoints first (Waypoint 3D tool, Load mission or goal import)."
+        : !readiness_ok ? "Robot is NOT READY (see the readiness list)."
+        : QString("Send the %1 queued waypoint(s) as one mission to %2 (the last waypoint is the goal).")
+              .arg(waypoint_count_).arg(bt_action_name_));
+    bt_abort_button_->setEnabled(static_cast<bool>(bt_client_));
+}
+
+void OperatorPanel::onStartBtMission()
+{
+    if (!bt_client_ || waypoint_queue_.poses.empty())
+    {
+        return;
+    }
+    if (!bt_client_->action_server_is_ready())
+    {
+        bt_status_label_->setText(
+            QString("Mission (BT): %1 not available (mission BT not running?)").arg(bt_action_name_));
+        return;
+    }
+    NavigateThroughPoses::Goal goal;
+    const std::string frame = waypoint_queue_.header.frame_id.empty() ? "map" : waypoint_queue_.header.frame_id;
+    for (const auto& pose : waypoint_queue_.poses)
+    {
+        geometry_msgs::msg::PoseStamped stamped;
+        stamped.header.frame_id = frame;
+        stamped.pose = pose;
+        goal.poses.push_back(stamped);
+    }
+    const int count = static_cast<int>(goal.poses.size());
+    // a new mission makes the previous escalation obsolete
+    escalation_acknowledged_stamp_ = escalation_shown_stamp_;
+    escalation_frame_->setVisible(false);
+    bt_goal_active_ = true;
+    bt_status_label_->setText(QString("Mission (BT): sending %1 pose(s)...").arg(count));
+    updateBtButtons();
+
+    rclcpp_action::Client<NavigateThroughPoses>::SendGoalOptions options;
+    auto guard = QPointer<OperatorPanel>(this);
+    options.goal_response_callback =
+        [this, guard, count](const rclcpp_action::ClientGoalHandle<NavigateThroughPoses>::SharedPtr& handle)
+        {
+            if (!guard)
+            {
+                return;
+            }
+            QMetaObject::invokeMethod(this, [this, handle, count]() {
+                bt_goal_handle_ = handle;
+                if (!handle)
+                {
+                    bt_goal_active_ = false;
+                    bt_status_label_->setText("Mission (BT): REJECTED by the mission server");
+                }
+                else
+                {
+                    bt_status_label_->setText(QString("Mission (BT): running, %1 pose(s)").arg(count));
+                }
+                updateBtButtons();
+            }, Qt::QueuedConnection);
+        };
+    options.feedback_callback =
+        [this, guard](rclcpp_action::ClientGoalHandle<NavigateThroughPoses>::SharedPtr,
+                      const std::shared_ptr<const NavigateThroughPoses::Feedback> feedback)
+        {
+            if (!guard)
+            {
+                return;
+            }
+            const QString text = QString("Mission (BT): running, %1 pose(s) left, %2 m, %3 recoveries")
+                .arg(feedback->number_of_poses_remaining)
+                .arg(feedback->distance_remaining, 0, 'f', 1)
+                .arg(feedback->number_of_recoveries);
+            QMetaObject::invokeMethod(this, [this, text]() {
+                if (bt_goal_active_)
+                {
+                    bt_status_label_->setText(text);
+                }
+            }, Qt::QueuedConnection);
+        };
+    options.result_callback =
+        [this, guard](const rclcpp_action::ClientGoalHandle<NavigateThroughPoses>::WrappedResult& result)
+        {
+            if (!guard)
+            {
+                return;
+            }
+            QString text;
+            switch (result.code)
+            {
+            case rclcpp_action::ResultCode::SUCCEEDED:
+                text = "Mission (BT): SUCCEEDED";
+                break;
+            case rclcpp_action::ResultCode::CANCELED:
+                text = "Mission (BT): aborted (canceled)";
+                break;
+            default:
+                text = "Mission (BT): FAILED";
+                if (result.result && !result.result->error_msg.empty())
+                {
+                    text += ": " + QString::fromStdString(result.result->error_msg);
+                }
+                text += " (see escalation)";
+                break;
+            }
+            QMetaObject::invokeMethod(this, [this, text]() {
+                bt_goal_active_ = false;
+                bt_goal_handle_.reset();
+                bt_status_label_->setText(text);
+                updateBtButtons();
+            }, Qt::QueuedConnection);
+        };
+    bt_client_->async_send_goal(goal, options);
+}
+
+void OperatorPanel::onAbortBtMission()
+{
+    if (!bt_client_)
+    {
+        return;
+    }
+    if (!bt_client_->action_server_is_ready())
+    {
+        bt_status_label_->setText(
+            QString("Mission (BT): %1 not available; use Pause / Abort mission").arg(bt_action_name_));
+        return;
+    }
+    // All goals: also a mission started elsewhere (CLI, goal import) or
+    // before RViz was restarted
+    bt_client_->async_cancel_all_goals();
+    bt_status_label_->setText("Mission (BT): abort requested...");
 }
 
 } // namespace ugv_nav4d_ros2_operator_panel

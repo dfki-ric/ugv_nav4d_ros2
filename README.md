@@ -128,6 +128,22 @@ planner parameters (`navigation_controllers` is a comma-separated string there):
   cmd_vel_topic: /artemis2/cmd_vel
 ```
 
+Optional panel section (RViz config keys only; all off by default, so a
+config without them shows the panel unchanged):
+
+| Key | Default | Effect |
+|---|---|---|
+| `readiness_topic` | empty (hidden) | std_msgs/String JSON `{"ready", "level", "problems", "statuses"}` (transient local): large READY / NOT READY banner pinned at the top with the problem list (all statuses in the tooltip); NOT READY when no update for 5 s |
+| `escalation_topic` | empty (hidden) | std_msgs/String JSON `{"problem", "details", "tried", "robot_pose", "hint"?, "stamp", ...}` (transient local): red box with problem, details, what was tried, position and a hint (the message's `hint`, else a built-in text per problem code); "Acknowledge" hides it until the next one |
+| `enable_bt_mission` | `false` | "Start mission (BT)": sends the waypoint queue (`/ugv_nav4d_ros2/waypoint_poses`, the last waypoint is the goal) as one `nav2_msgs/NavigateThroughPoses` goal, enabled with a non-empty queue and (if `readiness_topic` is set) READY; "Abort mission (BT)": cancels all goals of that action; feedback / result in the line below |
+| `bt_mission_action` | `/navigate_through_poses` | action name for the two buttons |
+
+```yaml
+  readiness_topic: /artemis2/readiness
+  escalation_topic: /artemis2/mission/escalation
+  enable_bt_mission: true
+```
+
 `ugv_nav4d.launch.py` passes `main_param_file` to the bag recorder, so its
 `extra_topics` go into a `nav_bag_recorder:` section of the same file. The
 Jump-To-Robot tool's frame defaults to `base_link` (tool property). The bench

@@ -27,7 +27,8 @@
     <depend>rviz_rendering</depend>
     <depend>std_srvs</depend>
     <depend>controller_manager_msgs</depend>
-    <exec_depend>nav2_msgs</exec_depend>
+    <depend>nav2_msgs</depend>
+    <depend>rclcpp_action</depend>
     <exec_depend>action_msgs</exec_depend>
     <exec_depend>diagnostic_msgs</exec_depend>
     <depend>pluginlib</depend>

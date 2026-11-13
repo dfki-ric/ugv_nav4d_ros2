@@ -201,6 +201,10 @@ target_include_directories(ugv_nav4d_ros2_operator_panel PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/ugv_nav4d_ros2_operator_panel/>
   $<INSTALL_INTERFACE:include>
 )
+# Start / abort of a NavigateThroughPoses mission (optional panel section)
+find_package(nav2_msgs REQUIRED)
+find_package(rclcpp_action REQUIRED)
+ament_target_dependencies(ugv_nav4d_ros2_operator_panel nav2_msgs rclcpp_action)
 target_link_libraries(ugv_nav4d_ros2_operator_panel
   Qt5::Core
   Qt5::Widgets
