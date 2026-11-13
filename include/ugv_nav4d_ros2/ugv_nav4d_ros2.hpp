@@ -129,8 +129,11 @@ private:
     void processGoalRequest(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
     // Moves a clicked goal/waypoint (body pose) onto the drivable trav patch of
     // its grid cell; clicks on RViz overlays (costmap, lidar points) carry the
-    // overlay's height, not the ground's.
-    void snapToDrivableSurface(geometry_msgs::msg::Pose& pose, const std::string& what);
+    // overlay's height, not the ground's. With goal_snap_radius > 0, a pose
+    // whose cell has no drivable patch is moved in XY to the nearest drivable
+    // cell (same level, goal heading allowed) within that radius. Returns a
+    // human-readable note when the pose was moved in XY, empty otherwise.
+    std::string snapToDrivableSurface(geometry_msgs::msg::Pose& pose, const std::string& what);
     void readStartPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
 
     //waypoints
@@ -340,6 +343,9 @@ private:
     double groom_wheel_z_baseline_{std::numeric_limits<double>::quiet_NaN()};
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr auto_plan_state_publisher;
     bool auto_plan_enabled_{false};
+    // Note about the last XY goal snap; appended to the planner status of the
+    // plan it belongs to and cleared when that plan finishes.
+    std::string goal_snap_note_;
     rclcpp::Service<ugv_nav4d_ros2::srv::DeleteMlsPatches>::SharedPtr mls_delete_last_zone_service;
     rclcpp::Service<ugv_nav4d_ros2::srv::SetFillPlane>::SharedPtr mls_fill_last_zone_service;
     int height_info_tick_ = 0;

@@ -865,7 +865,7 @@ void PathPlannerNode::processGoalRequest(const geometry_msgs::msg::PoseStamped::
     start_pose_rbs.orientation = Eigen::Quaterniond(start_pose.pose.orientation.w, start_pose.pose.orientation.x, start_pose.pose.orientation.y, start_pose.pose.orientation.z);
 
     geometry_msgs::msg::Pose goal = msg->pose;
-    snapToDrivableSurface(goal, "Goal");
+    goal_snap_note_ = snapToDrivableSurface(goal, "Goal");
     goal_pose_rbs.position = Eigen::Vector3d(goal.position.x, goal.position.y, goal.position.z);
     goal_pose_rbs.orientation = Eigen::Quaterniond(goal.orientation.w, goal.orientation.x, goal.orientation.y, goal.orientation.z);
 
@@ -948,54 +948,139 @@ void PathPlannerNode::autoPlanQueueChanged(){
     autoPlanIfEnabled();
 }
 
-void PathPlannerNode::snapToDrivableSurface(geometry_msgs::msg::Pose& pose, const std::string& what){
+std::string PathPlannerNode::snapToDrivableSurface(geometry_msgs::msg::Pose& pose, const std::string& what){
     if (!traversability_generator_ptr){
-        return;
+        return "";
     }
     const auto& trav_map = traversability_generator_ptr->getTraversabilityMap();
     const double dist_to_ground = get_parameter("distToGround").as_double();
     const Eigen::Vector3d clicked(pose.position.x, pose.position.y, pose.position.z - dist_to_ground);
+    if (!clicked.allFinite()){
+        return "";
+    }
+    const auto is_drivable = [](const traversability_generator3d::TravGenNode* n){
+        const auto type = n->getUserData().nodeType;
+        return type == traversability_generator3d::NodeType::TRAVERSABLE ||
+               type == traversability_generator3d::NodeType::PARTIALLY_TRAVERSABLE;
+    };
 
     maps::grid::Index idx;
-    if (!trav_map.toGrid(clicked, idx)){
-        return;
+    if (trav_map.toGrid(clicked, idx)){
+        // Drivable patch of this cell closest to the clicked height (keeps the
+        // intended level where several surfaces are stacked)
+        bool found = false;
+        double best_z = 0.0;
+        for (const traversability_generator3d::TravGenNode* n : trav_map.at(idx)){
+            if (!is_drivable(n)){
+                continue;
+            }
+            Eigen::Vector3d position;
+            trav_map.fromGrid(n->getIndex(), position, n->getHeight(), false);
+            if (!found || std::abs(position.z() - clicked.z()) < std::abs(best_z - clicked.z())){
+                best_z = position.z();
+                found = true;
+            }
+        }
+
+        if (found){
+            if (std::abs(best_z - clicked.z()) > 0.05){
+                RCLCPP_INFO_STREAM(this->get_logger(), what << " at (" << pose.position.x << ", " << pose.position.y
+                                   << "): height moved from " << clicked.z() << " to the drivable ground at " << best_z);
+                pose.position.z = best_z + dist_to_ground;
+            }
+            return "";
+        }
     }
 
-    // Drivable patch of this cell closest to the clicked height (keeps the
-    // intended level where several surfaces are stacked)
+    // The cell is missing, outside the map or not drivable: optional XY search
+    // for the nearest drivable cell on the same level (goal_snap_radius = 0
+    // keeps the previous behaviour of leaving the pose untouched).
+    const double radius = get_parameter("goal_snap_radius").as_double();
+    if (!(radius > 0.0)){
+        return "";
+    }
+    const double z_tolerance = get_parameter("goal_snap_z_tolerance").as_double();
+    const double resolution = std::min(trav_map.getResolution().x(), trav_map.getResolution().y());
+    if (!(resolution > 0.0)){
+        return "";
+    }
+    // Requested heading: candidates whose allowed orientations exclude it
+    // (partially traversable cells next to obstacles, footprint-checked by the
+    // traversability generator; slope limits) cannot be reached as goals.
+    const Eigen::Quaterniond q(pose.orientation.w, pose.orientation.x, pose.orientation.y, pose.orientation.z);
+    const bool has_yaw = q.coeffs().allFinite() && q.norm() > 1e-6;
+    const base::Angle yaw = base::Angle::fromRad(has_yaw ? base::getYaw(q.normalized()) : 0.0);
+
+    const int cells = static_cast<int>(std::ceil(radius / resolution));
     bool found = false;
-    double best_z = 0.0;
-    for (const traversability_generator3d::TravGenNode* n : trav_map.at(idx)){
-        const auto type = n->getUserData().nodeType;
-        if (type != traversability_generator3d::NodeType::TRAVERSABLE &&
-            type != traversability_generator3d::NodeType::PARTIALLY_TRAVERSABLE){
-            continue;
-        }
-        Eigen::Vector3d position;
-        trav_map.fromGrid(n->getIndex(), position, n->getHeight(), false);
-        if (!found || std::abs(position.z() - clicked.z()) < std::abs(best_z - clicked.z())){
-            best_z = position.z();
-            found = true;
+    double best_dist = std::numeric_limits<double>::infinity();
+    double best_dz = std::numeric_limits<double>::infinity();
+    Eigen::Vector3d best_position = Eigen::Vector3d::Zero();
+    for (int dx = -cells; dx <= cells; ++dx){
+        for (int dy = -cells; dy <= cells; ++dy){
+            const Eigen::Vector3d probe = clicked + Eigen::Vector3d(dx * resolution, dy * resolution, 0.0);
+            maps::grid::Index cidx;
+            if (!trav_map.toGrid(probe, cidx)){
+                continue;
+            }
+            for (const traversability_generator3d::TravGenNode* n : trav_map.at(cidx)){
+                if (!is_drivable(n)){
+                    continue;
+                }
+                Eigen::Vector3d position;
+                trav_map.fromGrid(n->getIndex(), position, n->getHeight(), false);
+                const double dist = std::hypot(position.x() - clicked.x(), position.y() - clicked.y());
+                const double dz = std::abs(position.z() - clicked.z());
+                if (dist > radius || dz > z_tolerance){
+                    continue;
+                }
+                const auto& allowed = n->getUserData().allowedOrientations;
+                if (has_yaw && !allowed.empty()){
+                    const bool yaw_ok = std::any_of(allowed.begin(), allowed.end(),
+                        [&yaw](const base::AngleSegment& segment){ return segment.isInside(yaw); });
+                    if (!yaw_ok){
+                        continue;
+                    }
+                }
+                if (dist < best_dist - 1e-6 || (std::abs(dist - best_dist) <= 1e-6 && dz < best_dz)){
+                    best_dist = dist;
+                    best_dz = dz;
+                    best_position = position;
+                    found = true;
+                }
+            }
         }
     }
 
-    if (found && std::abs(best_z - clicked.z()) > 0.05){
-        RCLCPP_INFO_STREAM(this->get_logger(), what << " at (" << pose.position.x << ", " << pose.position.y
-                           << "): height moved from " << clicked.z() << " to the drivable ground at " << best_z);
-        pose.position.z = best_z + dist_to_ground;
+    std::ostringstream note;
+    note << std::fixed << std::setprecision(2);
+    if (!found){
+        note << what << " at (" << pose.position.x << ", " << pose.position.y
+             << ") is not on drivable ground and no drivable cell lies within goal_snap_radius "
+             << radius << " m";
+        RCLCPP_WARN_STREAM(this->get_logger(), note.str());
+        return note.str();
     }
+    note << what << " moved " << best_dist << " m from (" << pose.position.x << ", " << pose.position.y
+         << ") to the nearest drivable cell (" << best_position.x() << ", " << best_position.y() << ")";
+    RCLCPP_WARN_STREAM(this->get_logger(), note.str() << ", ground z " << best_position.z());
+    pose.position.x = best_position.x();
+    pose.position.y = best_position.y();
+    pose.position.z = best_position.z() + dist_to_ground;
+    return note.str();
 }
 
 void PathPlannerNode::addWaypointCallback(const geometry_msgs::msg::PoseStamped::SharedPtr msg){
     std::lock_guard<std::recursive_mutex> lock(planner_mutex);
     geometry_msgs::msg::Pose waypoint = msg->pose;
-    snapToDrivableSurface(waypoint, "Waypoint");
+    const std::string snap_note = snapToDrivableSurface(waypoint, "Waypoint");
     waypoint_queue.push_back(waypoint);
     RCLCPP_INFO_STREAM(this->get_logger(), "Added waypoint " << waypoint_queue.size()
-                       << " at (" << msg->pose.position.x << ", " << msg->pose.position.y
-                       << ", " << msg->pose.position.z << ")");
+                       << " at (" << waypoint.position.x << ", " << waypoint.position.y
+                       << ", " << waypoint.position.z << ")");
     publishWaypointMarkers();
-    publishStatus(std::to_string(waypoint_queue.size()) + " waypoint(s) queued");
+    publishStatus(std::to_string(waypoint_queue.size()) + " waypoint(s) queued" +
+                  (snap_note.empty() ? std::string() : " (" + snap_note + ")"));
     autoPlanQueueChanged();
 }
 
@@ -1206,7 +1291,8 @@ void PathPlannerNode::planThroughWaypoints(bool record_mission){
 
     RCLCPP_INFO_STREAM(this->get_logger(), "Planner state: Planning through "
                        << waypoint_queue.size() << " waypoint(s)");
-    publishStatus("Planning through " + std::to_string(waypoint_queue.size()) + " waypoint(s)...");
+    publishStatus("Planning through " + std::to_string(waypoint_queue.size()) + " waypoint(s)..." +
+                  (goal_snap_note_.empty() ? std::string() : " (" + goal_snap_note_ + ")"));
     is_planning = true;
     struct PlanningFlagGuard {
         std::atomic<bool>& flag;
@@ -1273,6 +1359,10 @@ void PathPlannerNode::planThroughWaypoints(bool record_mission){
                 break;
             }
             why << " Mission aborted; the waypoint queue is kept for correction.";
+            if (!goal_snap_note_.empty()){
+                why << " (" << goal_snap_note_ << ")";
+                goal_snap_note_.clear();
+            }
             RCLCPP_ERROR_STREAM(this->get_logger(), why.str());
             publishStatus(why.str());
             latest_trajectory2D.clear();
@@ -1318,6 +1408,10 @@ void PathPlannerNode::planThroughWaypoints(bool record_mission){
     std::ostringstream chain_msg;
     chain_msg << "FOUND_SOLUTION: " << targets.size() << " leg(s), " << combined3D.size()
               << " trajectory segment(s) (" << std::fixed << std::setprecision(2) << chain_seconds << " s)";
+    if (!goal_snap_note_.empty()){
+        chain_msg << " (" << goal_snap_note_ << ")";
+        goal_snap_note_.clear();
+    }
     RCLCPP_INFO_STREAM(this->get_logger(), chain_msg.str());
     publishStatus(chain_msg.str());
 
@@ -4071,7 +4165,7 @@ void PathPlannerNode::plan(bool record_mission){
     RCLCPP_INFO_STREAM(this->get_logger(), "Planning: start (" << start_pose_rbs.position.transpose()
                        << ") -> goal (" << goal_pose_rbs.position.transpose()
                        << "), time budget " << planner_config.maxTime << " s");
-    publishStatus("Planning...");
+    publishStatus("Planning..." + (goal_snap_note_.empty() ? std::string() : " (" + goal_snap_note_ + ")"));
 
     const auto plan_t0 = std::chrono::steady_clock::now();
     ugv_nav4d::Planner::PLANNING_RESULT res = planner_ptr->plan(time, start_pose_rbs, goal_pose_rbs, trajectory2D, trajectory3D, dumpOnError, dumpOnSuccess);
@@ -4087,6 +4181,10 @@ void PathPlannerNode::plan(bool record_mission){
         result_msg << ": " << trajectory3D.size() << " trajectory segment(s)";
     }
     result_msg << " (" << std::fixed << std::setprecision(2) << plan_seconds << " s)";
+    if (!goal_snap_note_.empty()){
+        result_msg << " (" << goal_snap_note_ << ")";
+        goal_snap_note_.clear();
+    }
     if (res == ugv_nav4d::Planner::FOUND_SOLUTION) {
         RCLCPP_INFO_STREAM(this->get_logger(), result_msg.str());
     } else {
@@ -4983,6 +5081,14 @@ void PathPlannerNode::declareParameters(){
     // Period [s] for publishing the measured wheelbase (Float32), the
     // footprint polygon and the RViz markers; <= 0 disables the publisher.
     declare_parameter("footprint_publish_period", 0.1);
+
+    // Goal/waypoint snapping in XY: when the clicked cell has no drivable
+    // (TRAVERSABLE / PARTIALLY_TRAVERSABLE) patch, move the pose to the
+    // nearest drivable cell within this radius [m] whose ground is within
+    // goal_snap_z_tolerance [m] of the requested height (same level) and
+    // that allows the requested heading. 0 = off (pose left untouched).
+    declare_parameter("goal_snap_radius", 0.0);
+    declare_parameter("goal_snap_z_tolerance", 1.0);
 
     // Operator panel (RViz) settings, read by the panel from this node so
     // they live in the robot's planner config. An RViz config key of the same
