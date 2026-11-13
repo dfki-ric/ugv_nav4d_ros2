@@ -155,7 +155,12 @@ private:
                               const std::string& failure_reason = "");
     void publishRouteRisk(const nav_msgs::msg::Path& path,
                           const ugv_nav4d_ros2::msg::LabeledPathArray& labeled);
-    bool validatePendingPath();
+    /** @p live_overlay: re-validation after a live obstacle overlay change.
+     *  For an executing route only the not-yet-driven part within
+     *  live_map_route_horizon is checked, and invalidations are rate-limited
+     *  by live_map_invalidate_period (a blocked route is re-checked on later
+     *  ticks). Without it the whole route is checked (unchanged behaviour). */
+    bool validatePendingPath(bool live_overlay = false);
     //Orientation inspection: render allowed-orientation wedges for all
     //partially traversable cells inside an operator-drawn region.
     void inspectOrientationsCallback(const geometry_msgs::msg::PolygonStamped::SharedPtr msg);
@@ -219,8 +224,14 @@ private:
     void setupLiveMapUpdates();
     void liveCloudCallback(size_t slot, const sensor_msgs::msg::PointCloud2::SharedPtr msg);
     void liveMapTick();
-    size_t collectLivePoints(std::vector<Eigen::Vector3d>& points);
-    void liveOverlayUpdate(const std::vector<Eigen::Vector3d>& points);
+    /** Points of live_map_ground_topics go to @p ground, all others to @p points. */
+    size_t collectLivePoints(std::vector<Eigen::Vector3d>& points, std::vector<Eigen::Vector3d>& ground);
+    /** Returns true if it re-validated the route (overlay changed). */
+    bool liveOverlayUpdate(const std::vector<Eigen::Vector3d>& points,
+                           const std::vector<Eigen::Vector3d>& ground);
+    /** Advance the robot's progress index on the executing route (monotonic,
+     *  so loop routes do not jump). */
+    void updateLiveRouteProgress();
     void liveMergeUpdate(const std::vector<Eigen::Vector3d>& points);
     void liveMergeRegenerate();
     // Restore all trav nodes the overlay changed to their original state.
@@ -235,7 +246,7 @@ private:
     struct LiveCell {
         int ix = 0;
         int iy = 0;
-        double ground_z = 0.0;
+        double ground_z = 0.0;   // height of the a-priori trav patch
         int hits = 0;            // consecutive updates with obstacle evidence
         int free = 0;            // consecutive updates observed free (confirmed cells)
         bool confirmed = false;
@@ -250,6 +261,12 @@ private:
     std::vector<rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr> live_cloud_subscriptions_;
     std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> live_clouds_;
     std::vector<bool> live_cloud_fresh_;
+    std::vector<bool> live_cloud_is_ground_;
+    // Executing route: flat pose index the robot has reached, and the time of
+    // the last live-overlay-triggered invalidation (rate limit).
+    size_t live_route_progress_ = 0;
+    bool live_has_invalidated_ = false;
+    rclcpp::Time live_last_invalidation_{0, 0, RCL_ROS_TIME};
     rclcpp::TimerBase::SharedPtr live_map_timer_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr live_map_status_publisher_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr clear_live_obstacles_service_;

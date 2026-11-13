@@ -4833,15 +4833,38 @@ void PathPlannerNode::clearExecutingPathDisplay(){
     colored_path_publisher->publish(clear_markers);
 }
 
-bool PathPlannerNode::validatePendingPath(){
+bool PathPlannerNode::validatePendingPath(bool live_overlay){
     if (!has_pending_path || !traversability_generator_ptr){
         return false;
     }
     const auto& map = traversability_generator_ptr->getTraversabilityMap();
+    // Live overlay on an executing route: only the part ahead of the robot
+    // (from its progress index up to live_map_route_horizon along the route)
+    // counts; obstacles on the driven part or far ahead do not stop it (the
+    // far part is re-checked on later ticks as the robot gets there).
+    const bool ahead_only = live_overlay && path_approved;
+    const double horizon = ahead_only ? get_parameter("live_map_route_horizon").as_double()
+                                      : std::numeric_limits<double>::infinity();
+    size_t flat_index = 0;
+    double arc_ahead = 0.0;
+    const geometry_msgs::msg::Point* previous = nullptr;
     bool valid = true;
     for (size_t segment_index = 0; segment_index < pending_labeled_path.paths.size(); ++segment_index){
         const auto& segment = pending_labeled_path.paths[segment_index];
-        for (size_t pose_index = 0; pose_index < segment.poses.size(); ++pose_index){
+        for (size_t pose_index = 0; pose_index < segment.poses.size(); ++pose_index, ++flat_index){
+            if (ahead_only){
+                if (flat_index < live_route_progress_){
+                    continue;
+                }
+                const auto& q = segment.poses[pose_index].pose.position;
+                if (previous){
+                    arc_ahead += std::hypot(q.x - previous->x, q.y - previous->y);
+                }
+                previous = &q;
+                if (horizon > 0.0 && arc_ahead > horizon){
+                    break;
+                }
+            }
             // A native rescue motion is intentionally allowed to overlap the
             // obstacle/frontier around the stuck robot. Its contract is that
             // the endpoint is free, so map refreshes validate that endpoint.
@@ -4870,6 +4893,31 @@ bool PathPlannerNode::validatePendingPath(){
             }
         }
         if (!valid) break;
+        if (ahead_only && horizon > 0.0 && arc_ahead > horizon) break;
+    }
+    if (ahead_only){
+        // Rate limit: at most one live-overlay invalidation of an executing
+        // route per live_map_invalidate_period, so a stream of new cells cannot
+        // make the mission replan in a loop. A blocked route is not forgotten:
+        // liveMapTick re-checks it every update and invalidates once allowed.
+        // route_valid is only published when the route is actually stopped.
+        if (valid){
+            return true;
+        }
+        // ROS time: in simulation the period follows the sim clock.
+        const rclcpp::Time now = this->get_clock()->now();
+        const double period = get_parameter("live_map_invalidate_period").as_double();
+        if (live_has_invalidated_ && now.get_clock_type() == live_last_invalidation_.get_clock_type() &&
+            now >= live_last_invalidation_ && (now - live_last_invalidation_).seconds() < period){
+            RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                                 "Live obstacle ahead on the route; invalidation deferred "
+                                 "(live_map_invalidate_period).");
+            return true;
+        }
+        live_has_invalidated_ = true;
+        live_last_invalidation_ = now;
+        RCLCPP_WARN(this->get_logger(), "Live obstacle on the route ahead (from route pose %zu); "
+                    "invalidating the executing route.", live_route_progress_);
     }
     // route_valid describes the route the follower is driving. Only the approved
     // path is that route; a pending unapproved preview must not raise or lower the
@@ -4907,6 +4955,7 @@ void PathPlannerNode::executePathCallback(const std::shared_ptr<std_srvs::srv::T
     }
     execute_path_publisher->publish(pending_labeled_path);
     path_approved = true;
+    live_route_progress_ = 0;
     publishPreviewPending();
     // Commit the mission anchor now that the plan is actually being driven; a
     // preview that was never executed leaves the return-home anchor untouched.
@@ -5116,9 +5165,18 @@ void PathPlannerNode::declareParameters(){
     declare_parameter("live_map_confirm_count", 2);     // consecutive updates to confirm
     declare_parameter("live_map_clear_count", 3);       // consecutive free updates to clear
     declare_parameter("live_map_obstacle_height", 0.0); // [m] above ground; <= 0: maxStepHeight
-    declare_parameter("live_map_ground_tolerance", 0.15); // [m] |z - ground| counted as ground
+    declare_parameter("live_map_ground_tolerance", 0.15); // [m] raw scans: |z - lowest point| counted as ground
     declare_parameter("live_map_robot_margin", 0.3);    // [m] ignore points this close to the footprint
     declare_parameter("live_map_merge_period", 60.0);   // [s] merge mode: min. time between full trav refreshes
+    // Overlay mode: points of these topics are the live ground (GSeg3D ground);
+    // obstacle points are measured against it, not against the a-priori map.
+    // No ground topic (raw lidar): the lowest point per cell is the ground.
+    declare_parameter("live_map_ground_topics", std::vector<std::string>{"/ground_segmentation/ground_points"});
+    declare_parameter("live_map_ground_radius", 0.5);   // [m] neighbourhood for the live ground reference (max)
+    declare_parameter("live_map_map_tolerance", 0.6);   // [m] live ground vs. a-priori patch height
+    declare_parameter("live_map_min_extent", 0.1);      // [m] min. vertical extent of a cell's obstacle points
+    declare_parameter("live_map_route_horizon", 20.0);  // [m] executing route: check this far ahead (<= 0: to the end)
+    declare_parameter("live_map_invalidate_period", 10.0); // [s] min. time between live-overlay invalidations
     declare_parameter("goal_snap_radius", 0.0);
     declare_parameter("goal_snap_z_tolerance", 1.0);
 
@@ -5652,10 +5710,12 @@ void PathPlannerNode::triggerPlanningFromGUI(const base::Pose& /*start*/, const 
 // The a-priori map (survey PLY) and reality differ (walls a few decimetres
 // further in, new objects). With live_map_updates the planner consumes live
 // scans at live_map_rate:
-//  - "overlay" (default): points are classified against the EXISTING trav map
-//    (ground = the highest trav node at or below the point; obstacle = between
-//    live_map_obstacle_height and robotHeight above it). Cells with obstacle
-//    evidence in live_map_confirm_count consecutive updates become OBSTACLE,
+//  - "overlay" (default): points are classified against the LIVE ground
+//    (live_map_ground_topics, e.g. GSeg3D ground points; highest ground within
+//    live_map_ground_radius; obstacle = between live_map_obstacle_height and
+//    robotHeight above it), on cells whose a-priori trav patch is drivable.
+//    Cells with enough points (live_map_min_points, live_map_min_extent) in
+//    live_map_confirm_count consecutive updates become OBSTACLE,
 //    and drivable nodes around them get their allowed headings re-checked
 //    against the robot footprint (PARTIALLY_TRAVERSABLE / INFLATED_OBSTACLE).
 //    No re-expansion, so the cost is independent of the map size. Confirmed
@@ -5667,7 +5727,9 @@ void PathPlannerNode::triggerPlanningFromGUI(const base::Pose& /*start*/, const 
 //    merged into the MLS and the full traversability expansion is re-run
 //    (cost grows with the map; only for small maps).
 // After a change the pending/executing route is re-validated, so an
-// executing route that now crosses an obstacle pauses "replan required".
+// executing route that now crosses an obstacle within live_map_route_horizon
+// ahead of the robot pauses "replan required" (rate-limited by
+// live_map_invalidate_period).
 
 namespace {
 uint64_t liveCellKey(int ix, int iy, double ground_z){
@@ -5750,6 +5812,7 @@ void PathPlannerNode::setupLiveMapUpdates(){
         return;
     }
     const auto topics = get_parameter("live_map_topics").as_string_array();
+    const auto ground_topics = get_parameter("live_map_ground_topics").as_string_array();
     for (const auto& topic : topics){
         if (topic.empty()){
             continue;
@@ -5757,6 +5820,8 @@ void PathPlannerNode::setupLiveMapUpdates(){
         const size_t slot = live_clouds_.size();
         live_clouds_.push_back(nullptr);
         live_cloud_fresh_.push_back(false);
+        live_cloud_is_ground_.push_back(
+            std::find(ground_topics.begin(), ground_topics.end(), topic) != ground_topics.end());
         // SensorDataQoS (best effort) matches both reliable and best-effort
         // lidar publishers.
         live_cloud_subscriptions_.push_back(create_subscription<sensor_msgs::msg::PointCloud2>(
@@ -5778,6 +5843,9 @@ void PathPlannerNode::setupLiveMapUpdates(){
     info << "live map updates (" << mode << ") from";
     for (const auto& topic : topics){
         info << ' ' << topic;
+        if (mode == "overlay" && std::find(ground_topics.begin(), ground_topics.end(), topic) != ground_topics.end()){
+            info << " (ground)";
+        }
     }
     info << " at " << rate << " Hz within " << get_parameter("live_map_radius").as_double() << " m";
     RCLCPP_INFO_STREAM(this->get_logger(), info.str());
@@ -5813,13 +5881,21 @@ void PathPlannerNode::liveMapTick(){
         return;
     }
     const bool merge = get_parameter("live_map_mode").as_string() == "merge";
-    std::vector<Eigen::Vector3d> points;
-    if (collectLivePoints(points) > 0){
+    updateLiveRouteProgress();
+    std::vector<Eigen::Vector3d> points, ground;
+    bool checked_route = false;
+    if (collectLivePoints(points, ground) > 0){
         if (merge){
+            points.insert(points.end(), ground.begin(), ground.end());
             liveMergeUpdate(points);
         } else {
-            liveOverlayUpdate(points);
+            checked_route = liveOverlayUpdate(points, ground);
         }
+    }
+    // The route ahead moves with the robot and an invalidation may have been
+    // deferred: re-check the executing route while live obstacles exist.
+    if (!merge && !checked_route && path_approved && has_pending_path && !live_cells_.empty()){
+        validatePendingPath(true);
     }
     if (merge && live_merge_dirty_ &&
         std::chrono::duration<double>(std::chrono::steady_clock::now() - live_last_regen_).count() >=
@@ -5828,13 +5904,57 @@ void PathPlannerNode::liveMapTick(){
     }
 }
 
-size_t PathPlannerNode::collectLivePoints(std::vector<Eigen::Vector3d>& points){
+void PathPlannerNode::updateLiveRouteProgress(){
+    if (!path_approved || !has_pending_path){
+        return;
+    }
+    // Search forward from the last progress only (bounded window), nearest
+    // pose with a small penalty per metre ahead, so on a loop route the start
+    // wins over the coinciding end.
+    constexpr double kWindow = 30.0, kAheadPenalty = 0.05;
+    const auto& rp = start_pose.pose.position;
+    size_t flat = 0, best = live_route_progress_;
+    double best_cost = std::numeric_limits<double>::infinity();
+    double arc = 0.0;
+    const geometry_msgs::msg::Point* previous = nullptr;
+    for (const auto& segment : pending_labeled_path.paths){
+        for (const auto& stamped : segment.poses){
+            const size_t index = flat++;
+            if (index < live_route_progress_){
+                continue;
+            }
+            const auto& q = stamped.pose.position;
+            if (previous){
+                arc += std::hypot(q.x - previous->x, q.y - previous->y);
+            }
+            previous = &q;
+            if (arc > kWindow){
+                break;
+            }
+            const double cost = std::hypot(q.x - rp.x, q.y - rp.y) + 0.5 * std::abs(q.z - rp.z) +
+                                kAheadPenalty * arc;
+            if (cost < best_cost){
+                best_cost = cost;
+                best = index;
+            }
+        }
+        if (arc > kWindow){
+            break;
+        }
+    }
+    live_route_progress_ = best;
+}
+
+size_t PathPlannerNode::collectLivePoints(std::vector<Eigen::Vector3d>& points,
+                                          std::vector<Eigen::Vector3d>& ground){
     std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> clouds;
+    std::vector<bool> is_ground;
     {
         std::lock_guard<std::mutex> lock(live_cloud_mutex_);
         for (size_t i = 0; i < live_clouds_.size(); ++i){
             if (live_cloud_fresh_[i] && live_clouds_[i]){
                 clouds.push_back(live_clouds_[i]);
+                is_ground.push_back(live_cloud_is_ground_[i]);
                 live_cloud_fresh_[i] = false;
             }
         }
@@ -5855,7 +5975,9 @@ size_t PathPlannerNode::collectLivePoints(std::vector<Eigen::Vector3d>& points){
     const double offset_x = traversability_config.footprintOffsetX;
 
     size_t used = 0;
-    for (const auto& cloud : clouds){
+    for (size_t c = 0; c < clouds.size(); ++c){
+        const auto& cloud = clouds[c];
+        std::vector<Eigen::Vector3d>& out = is_ground[c] ? ground : points;
         Eigen::Isometry3d cloud2world = Eigen::Isometry3d::Identity();
         if (!cloud->header.frame_id.empty() && cloud->header.frame_id != world_frame){
             geometry_msgs::msg::TransformStamped t;
@@ -5909,13 +6031,14 @@ size_t PathPlannerNode::collectLivePoints(std::vector<Eigen::Vector3d>& points){
             if (std::abs(bx) <= half_x && std::abs(by) <= half_y){
                 continue;
             }
-            points.push_back(p);
+            out.push_back(p);
         }
     }
     return used;
 }
 
-void PathPlannerNode::liveOverlayUpdate(const std::vector<Eigen::Vector3d>& points){
+bool PathPlannerNode::liveOverlayUpdate(const std::vector<Eigen::Vector3d>& points,
+                                        const std::vector<Eigen::Vector3d>& ground_points){
     using traversability_generator3d::NodeType;
     using traversability_generator3d::TravGenNode;
     const auto t0 = std::chrono::steady_clock::now();
@@ -5929,15 +6052,72 @@ void PathPlannerNode::liveOverlayUpdate(const std::vector<Eigen::Vector3d>& poin
     const int min_points = std::max<int64_t>(1, get_parameter("live_map_min_points").as_int());
     const int confirm = std::max<int64_t>(1, get_parameter("live_map_confirm_count").as_int());
     const int clear = std::max<int64_t>(1, get_parameter("live_map_clear_count").as_int());
+    const double min_extent = get_parameter("live_map_min_extent").as_double();
+    const double map_tol = get_parameter("live_map_map_tolerance").as_double();
+    const double resolution = trav.getResolution().x();
+    const int ground_cells_radius = std::max(0, static_cast<int>(std::ceil(
+        get_parameter("live_map_ground_radius").as_double() / resolution - 1e-6)));
 
-    struct Evidence {
-        int ix = 0, iy = 0;
-        double ground_z = 0.0;
-        int obstacle = 0, ground = 0;
-        double min_x = std::numeric_limits<double>::infinity(), min_y = std::numeric_limits<double>::infinity();
-        double max_x = -std::numeric_limits<double>::infinity(), max_y = -std::numeric_limits<double>::infinity();
+    // 1. Live ground per grid cell: the highest ground point of the segmented
+    //    ground cloud, or (raw scans, no ground topic) the lowest point.
+    const bool segmented = std::find(live_cloud_is_ground_.begin(), live_cloud_is_ground_.end(), true) !=
+                           live_cloud_is_ground_.end();
+    if (segmented && ground_points.empty()){
+        publishLiveMapStatus("overlay: no live ground points in this update; skipped");
+        return false;
+    }
+    const auto column_key = [](int ix, int iy){
+        return (static_cast<uint64_t>(static_cast<uint32_t>(ix)) << 32) | static_cast<uint32_t>(iy);
     };
-    std::unordered_map<uint64_t, Evidence> seen;
+    struct GroundCell { int ix, iy; double z; int count; };
+    std::unordered_map<uint64_t, GroundCell> ground_cells;
+    maps::grid::Index idx;
+    if (segmented){
+        for (const auto& p : ground_points){
+            if (!trav.toGrid(p, idx)) continue;
+            auto& g = ground_cells.try_emplace(column_key(idx.x(), idx.y()),
+                GroundCell{idx.x(), idx.y(), -std::numeric_limits<double>::infinity(), 0}).first->second;
+            g.z = std::max(g.z, p.z());
+            ++g.count;
+        }
+    } else {
+        for (const auto& p : points){
+            if (!trav.toGrid(p, idx)) continue;
+            auto& g = ground_cells.try_emplace(column_key(idx.x(), idx.y()),
+                GroundCell{idx.x(), idx.y(), std::numeric_limits<double>::infinity(), 0}).first->second;
+            g.z = std::min(g.z, p.z());
+        }
+        for (const auto& p : points){
+            if (!trav.toGrid(p, idx)) continue;
+            auto& g = ground_cells[column_key(idx.x(), idx.y())];
+            g.count += p.z() <= g.z + ground_tol ? 1 : 0;
+        }
+    }
+    // Reference ground of a cell: the HIGHEST live ground within
+    // live_map_ground_radius (conservative on slopes and undulations: a point
+    // must stand out above all ground seen around it).
+    std::unordered_map<uint64_t, double> reference_cache;
+    const auto reference = [&](int ix, int iy, double& z){
+        const uint64_t key = column_key(ix, iy);
+        auto it = reference_cache.find(key);
+        if (it == reference_cache.end()){
+            double best = std::numeric_limits<double>::quiet_NaN();
+            for (int dx = -ground_cells_radius; dx <= ground_cells_radius; ++dx){
+                for (int dy = -ground_cells_radius; dy <= ground_cells_radius; ++dy){
+                    const auto g = ground_cells.find(column_key(ix + dx, iy + dy));
+                    if (g != ground_cells.end() && (std::isnan(best) || g->second.z > best)){
+                        best = g->second.z;
+                    }
+                }
+            }
+            it = reference_cache.emplace(key, best).first;
+        }
+        z = it->second;
+        return !std::isnan(z);
+    };
+    // A-priori trav patch of the cell at the live ground (the maps may differ
+    // by a few decimetres); it must be drivable, i.e. the map does not already
+    // have this obstacle.
     const auto drivable = [this](TravGenNode* n){
         // The overlay itself re-types nodes; classify against the original.
         const auto it = live_overlay_snapshot_.find(n);
@@ -5945,47 +6125,96 @@ void PathPlannerNode::liveOverlayUpdate(const std::vector<Eigen::Vector3d>& poin
                                                                   : n->getUserData().nodeType;
         return type == NodeType::TRAVERSABLE || type == NodeType::PARTIALLY_TRAVERSABLE;
     };
+    const auto map_patch = [&](const maps::grid::Index& index, double z) -> TravGenNode* {
+        TravGenNode* best = nullptr;
+        double best_dz = map_tol;
+        for (TravGenNode* n : trav.at(index)){
+            const double dz = std::abs(n->getHeight() - z);
+            if (dz <= best_dz){
+                best = n;
+                best_dz = dz;
+            }
+        }
+        return best;
+    };
+
+    struct Evidence {
+        int ix = 0, iy = 0;
+        double ground_z = 0.0;
+        int obstacle = 0, ground = 0;
+        double min_dz = std::numeric_limits<double>::infinity(), max_dz = -std::numeric_limits<double>::infinity();
+        double min_x = std::numeric_limits<double>::infinity(), min_y = std::numeric_limits<double>::infinity();
+        double max_x = -std::numeric_limits<double>::infinity(), max_y = -std::numeric_limits<double>::infinity();
+        bool hit = false;
+    };
+    std::unordered_map<uint64_t, Evidence> seen;
+    size_t no_ground = 0, terrain = 0, mapped = 0;
+    // 2. Obstacle evidence: points more than obstacle_height (and below the
+    //    robot height) above the live reference ground.
     for (const auto& p : points){
-        maps::grid::Index idx;
         if (!trav.toGrid(p, idx)){
             continue;
         }
-        // Ground of this point: the highest trav node at or below it.
-        TravGenNode* ground = nullptr;
-        for (TravGenNode* n : trav.at(idx)){
-            if (n->getHeight() <= p.z() + ground_tol &&
-                (!ground || n->getHeight() > ground->getHeight())){
-                ground = n;
-            }
+        double ref = 0.0;
+        if (!reference(idx.x(), idx.y(), ref)){
+            ++no_ground;
+            continue;
         }
-        if (!ground || !drivable(ground)){
-            continue;  // unmapped or already an obstacle a priori
+        const double dz = p.z() - ref;
+        if (dz < obstacle_height || dz > body_height){
+            ++terrain;  // terrain (or overhead)
+            continue;
         }
-        const double dz = p.z() - ground->getHeight();
-        if (dz > body_height){
-            continue;  // overhead, above the robot
+        TravGenNode* node = map_patch(idx, ref);
+        if (!node || !drivable(node)){
+            ++mapped;  // unmapped / other level / already an obstacle a priori
+            continue;
         }
-        const uint64_t key = liveCellKey(idx.x(), idx.y(), ground->getHeight());
-        Evidence& ev = seen[key];
+        Evidence& ev = seen[liveCellKey(idx.x(), idx.y(), node->getHeight())];
         ev.ix = idx.x();
         ev.iy = idx.y();
-        ev.ground_z = ground->getHeight();
-        if (dz >= obstacle_height){
-            ++ev.obstacle;
-            ev.min_x = std::min(ev.min_x, p.x());
-            ev.min_y = std::min(ev.min_y, p.y());
-            ev.max_x = std::max(ev.max_x, p.x());
-            ev.max_y = std::max(ev.max_y, p.y());
-        } else if (std::abs(dz) <= ground_tol){
-            ++ev.ground;
+        ev.ground_z = node->getHeight();
+        ++ev.obstacle;
+        ev.min_dz = std::min(ev.min_dz, dz);
+        ev.max_dz = std::max(ev.max_dz, dz);
+        ev.min_x = std::min(ev.min_x, p.x());
+        ev.min_y = std::min(ev.min_y, p.y());
+        ev.max_x = std::max(ev.max_x, p.x());
+        ev.max_y = std::max(ev.max_y, p.y());
+    }
+    // 3. Free evidence: live ground observed in the cell itself.
+    for (const auto& kv : ground_cells){
+        const GroundCell& g = kv.second;
+        double ref = 0.0;
+        if (g.count <= 0 || !reference(g.ix, g.iy, ref)){
+            continue;
         }
+        const maps::grid::Index index(g.ix, g.iy);
+        TravGenNode* node = map_patch(index, ref);
+        if (!node){
+            continue;
+        }
+        Evidence& ev = seen[liveCellKey(g.ix, g.iy, node->getHeight())];
+        ev.ix = g.ix;
+        ev.iy = g.iy;
+        ev.ground_z = node->getHeight();
+        ev.ground += g.count;
+    }
+    // Enough points AND a vertical extent: single noisy returns or one scan
+    // ring grazing a terrain edge do not count.
+    size_t evidence_cells = 0;
+    for (auto& kv : seen){
+        Evidence& ev = kv.second;
+        ev.hit = ev.obstacle >= min_points && ev.max_dz - ev.min_dz >= min_extent;
+        evidence_cells += ev.hit ? 1 : 0;
     }
 
     size_t added = 0, removed = 0;
+    std::ostringstream added_cells;
     for (const auto& kv : seen){
         const Evidence& ev = kv.second;
         auto it = live_cells_.find(kv.first);
-        if (ev.obstacle >= min_points){
+        if (ev.hit){
             if (it == live_cells_.end()){
                 LiveCell cell;
                 cell.ix = ev.ix;
@@ -6008,7 +6237,12 @@ void PathPlannerNode::liveOverlayUpdate(const std::vector<Eigen::Vector3d>& poin
                 cell.max_y = ev.max_y;
                 if (cell.hits >= confirm){
                     cell.confirmed = true;
-                    ++added;
+                    if (++added <= 8){
+                        added_cells << std::fixed << std::setprecision(1) << " ("
+                                    << 0.5 * (cell.min_x + cell.max_x) << ", "
+                                    << 0.5 * (cell.min_y + cell.max_y) << ", " << cell.ground_z
+                                    << ", " << ev.obstacle << " pts, " << ev.max_dz << " m)";
+                    }
                 }
             }
         } else if (it != live_cells_.end() && ev.obstacle == 0 && ev.ground >= min_points){
@@ -6027,7 +6261,7 @@ void PathPlannerNode::liveOverlayUpdate(const std::vector<Eigen::Vector3d>& poin
     for (auto it = live_cells_.begin(); it != live_cells_.end(); ){
         if (!it->second.confirmed){
             const auto s = seen.find(it->first);
-            if (s == seen.end() || s->second.obstacle < min_points){
+            if (s == seen.end() || !s->second.hit){
                 it = live_cells_.erase(it);
                 continue;
             }
@@ -6041,9 +6275,11 @@ void PathPlannerNode::liveOverlayUpdate(const std::vector<Eigen::Vector3d>& poin
         confirmed += kv.second.confirmed ? 1 : 0;
     }
     std::ostringstream status;
-    status << std::fixed << std::setprecision(3) << "overlay: " << points.size() << " points, "
-           << confirmed << " confirmed obstacle cell(s) (+" << added << " -" << removed
-           << "), classify " << t_classify << " s";
+    status << std::fixed << std::setprecision(3) << "overlay: " << points.size() << " obstacle / "
+           << ground_points.size() << " ground points (" << no_ground << " without live ground, "
+           << terrain << " terrain, " << mapped << " on mapped obstacles), " << evidence_cells
+           << " evidence cell(s), " << confirmed << " confirmed obstacle cell(s) (+" << added << " -"
+           << removed << "), classify " << t_classify << " s";
     if (added || removed){
         const auto t_apply = std::chrono::steady_clock::now();
         restoreLiveOverlay();
@@ -6053,14 +6289,16 @@ void PathPlannerNode::liveOverlayUpdate(const std::vector<Eigen::Vector3d>& poin
         planner_ptr->updateMap(trav);
         const double update_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_update).count();
         publishTravMap();
-        validatePendingPath();
+        validatePendingPath(true);
         status << ", apply " << apply_s << " s (" << changed << " node(s)), planner map update "
                << update_s << " s";
-        RCLCPP_INFO_STREAM(this->get_logger(), "Live map " << status.str());
+        RCLCPP_INFO_STREAM(this->get_logger(), "Live map " << status.str()
+                           << (added ? "; new:" + added_cells.str() : std::string()));
     } else {
         RCLCPP_DEBUG_STREAM(this->get_logger(), "Live map " << status.str());
     }
     publishLiveMapStatus(status.str());
+    return added || removed;
 }
 
 void PathPlannerNode::restoreLiveOverlay(){

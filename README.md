@@ -235,17 +235,38 @@ stamp), only points within `live_map_radius` of the robot and outside its own
 footprint (+ `live_map_robot_margin`), processed at `live_map_rate` Hz and
 skipped while planning/rebuilding.
 
-`live_map_mode: overlay` (default, recommended) classifies each point against
-the existing trav map: its ground is the highest trav node at or below it;
-points between `live_map_obstacle_height` (<= 0: `maxStepHeight`) and
-`robotHeight` above that ground are obstacle evidence, points within
-`live_map_ground_tolerance` of it are free-ground evidence. A cell with at
-least `live_map_min_points` obstacle points in `live_map_confirm_count`
-consecutive updates becomes OBSTACLE, and the drivable nodes around it get
-their headings re-checked against the robot footprint
-(`robotSizeX/Y`, `footprintOffsetX`, `numYawSamples`) -> PARTIALLY_TRAVERSABLE
-or INFLATED_OBSTACLE, like the generator's own obstacle rim. There is no
-re-expansion, so the cost does not depend on the map size. Behaviour:
+`live_map_mode: overlay` (default, recommended) measures obstacles against
+the LIVE ground, not against the a-priori map (the survey and reality differ
+by a few decimetres in height, so slopes and undulations measured against the
+map's ground looked like obstacles):
+
+- Live ground: points of `live_map_ground_topics` (default
+  `/ground_segmentation/ground_points`, GSeg3D) give the ground per grid cell
+  (highest ground point). Without a ground topic (raw lidar) the lowest point
+  of each cell is the ground (points within `live_map_ground_tolerance` of it
+  count as ground). If a ground topic is configured but delivered no
+  points in an update, the update is skipped.
+- Reference ground of a cell: the highest live ground within
+  `live_map_ground_radius` (default 0.5 m = the 3x3 cells at 0.5 m
+  resolution). A point is obstacle evidence only if it stands more than
+  `live_map_obstacle_height` (<= 0: `maxStepHeight`) and less than
+  `robotHeight` above it; points without live ground nearby are ignored.
+- The cell's a-priori trav patch at that ground (within
+  `live_map_map_tolerance`) must be drivable: what the map already has is not
+  marked again, unmapped cells / other levels are not added.
+- A cell counts in an update with at least `live_map_min_points` obstacle
+  points spanning at least `live_map_min_extent` vertically (single noisy
+  returns and one scan ring grazing a terrain edge do not count). Points within
+  the robot footprint + `live_map_robot_margin` are dropped.
+- A cell that counts in `live_map_confirm_count` consecutive updates becomes
+  OBSTACLE, and the drivable nodes around it get their headings re-checked
+  against the robot footprint (`robotSizeX/Y`, `footprintOffsetX`,
+  `numYawSamples`) -> PARTIALLY_TRAVERSABLE or INFLATED_OBSTACLE, like the
+  generator's own obstacle rim. Live ground seen in the cell itself (and no
+  obstacle point) is free evidence.
+
+There is no re-expansion, so the cost does not depend on the map size.
+Behaviour:
 
 - Moving people/vehicles do not accumulate (consecutive confirmation); the
   local costmap handles dynamic obstacles.
@@ -258,9 +279,21 @@ re-expansion, so the cost does not depend on the map size. Behaviour:
 - The overlay keeps the original node state, survives trav map rebuilds (zones,
   footprint updates, regenerate) and is removed with
   `ros2 service call /ugv_nav4d_ros2/clear_live_obstacles std_srvs/srv/Trigger`.
-- Every change re-validates the pending/executing route: a route that now
-  crosses an obstacle sets `/ugv_nav4d_ros2/route_valid` false and the mission
-  status to PAUSED "Remaining route is no longer traversable; replan required".
+- Every change re-validates the pending/executing route. A pending preview is
+  checked completely. For an EXECUTING route only the part ahead of the robot
+  counts: from the robot's progress on the route (nearest route pose, searched
+  forward only, so loop routes do not jump) up to `live_map_route_horizon` m
+  (default 20, <= 0: to the end) along it; obstacles on the driven part or
+  further ahead do not stop it. While live obstacles exist the executing route
+  is re-checked every update, so a far obstacle stops it once it comes within
+  the horizon. A blocked route sets `/ugv_nav4d_ros2/route_valid` false and the
+  mission status to PAUSED "Remaining route is no longer traversable; replan
+  required" - at most once per `live_map_invalidate_period` s (default 10); a
+  route blocked within that period is invalidated when the period has passed
+  (if still blocked), so a stream of new cells cannot make the mission replan
+  in a loop. While an invalidation is held back the follower keeps driving;
+  the local costmap / collision monitor must stop it at the obstacle. Other
+  re-validations (zones, rebuilds) still check the whole route.
 - `/ugv_nav4d_ros2/live_map_status` (String) reports every update.
 
 `live_map_mode: merge` merges points of voxels seen in `live_map_confirm_count`
@@ -275,12 +308,59 @@ reason the overlay exists); overlay update with a 6k-point scan: classify ~1 ms,
 overlay apply < 1 ms (12 cells / 80 nodes), planner map update 0.2-0.4 s,
 trav map publish 0.1-0.2 s; merge mode: MLS merge 1 ms + full expansion 46-53 s.
 
-Recommended for Artemis 2 (sim): `live_map_updates: true`,
-`live_map_topics: ["/ground_segmentation/obstacle_points", "/ground_segmentation/ground_points"]`
-(GSeg3D, frame `artemis2/base_link`; ground points provide the clearing
-evidence) or `["/artemis2/velodyne/points"]` (frame `artemis2/velodyne`),
-`live_map_radius: 15.0`, `live_map_rate: 1.0`, `live_map_confirm_count: 2`,
-`live_map_clear_count: 3`.
+Recommended for Artemis 2 (sim and robot, GSeg3D running):
+
+```yaml
+live_map_updates: true
+live_map_mode: overlay
+live_map_topics: ["/ground_segmentation/obstacle_points", "/ground_segmentation/ground_points"]
+live_map_ground_topics: ["/ground_segmentation/ground_points"]
+live_map_radius: 15.0
+live_map_rate: 1.0
+live_map_obstacle_height: 0.0      # = maxStepHeight (0.3)
+live_map_ground_radius: 0.5        # 3x3 cells at 0.5 m
+live_map_map_tolerance: 0.6
+live_map_min_points: 3
+live_map_min_extent: 0.1
+live_map_confirm_count: 2
+live_map_clear_count: 3
+live_map_robot_margin: 0.3
+live_map_route_horizon: 20.0
+live_map_invalidate_period: 10.0
+```
+
+(GSeg3D publishes in `artemis2/base_link`.) With a raw lidar instead
+(`["/artemis2/velodyne/points"]`, frame `artemis2/velodyne`) set
+`live_map_ground_topics: []`; the lowest point per cell is then the ground,
+which is less robust on rough terrain.
+
+Offline test with recorded Langenaltheim sim data (GSeg3D clouds + TF replayed
+into a separate planner, sim config, 2 recordings of 4 and 3.3 min):
+
+- Start area (x 18..25, y 10..20, the robot approaching, waiting at and
+  leaving the start): previous classification (against the map's ground)
+  33-41 confirmed cells at the same time, 99 confirmations in total;
+  new classification: 0 cells in the start area. All remaining confirmed cells
+  (26 and 19) are next to trees: the Gazebo terrain is a 2.5D max-height
+  grid, so trees are solid mounds up to 3.4 m high in the sim, while the
+  survey map has ground plus canopy above robot height there (drivable). For
+  the sim these are real obstacles.
+- After the lidar-dropout fault the localization jumped by ~5 m for a moment;
+  the misplaced scan produced 18 cells at once (cleared again within ~5 s).
+  The overlay trusts the pose; this burst invalidates the route at most once
+  per `live_map_invalidate_period`.
+- Synthetic 1 x 1 x 0.7 m boxes with an executing route (follower replaced
+  by replanning 1 s after each invalidation, like the mission): a box 12 m
+  ahead on the route was confirmed after 2 updates (6-8 cells incl. edge
+  cells) and invalidated the route once; a box 6 m behind the robot on the
+  driven part was confirmed without invalidating; a box on the replanned
+  route, confirmed 3 s after the first invalidation, was held back and
+  invalidated the route only when `live_map_invalidate_period` had passed;
+  with `live_map_route_horizon: 8` a box 14 m ahead invalidated only once the
+  robot was within 8 m along the route. Boxes were cleared 2-4 updates after
+  they disappeared (3 free updates).
+- Cost unchanged: classify 1-4 ms per update (~2k obstacle + ~5k ground
+  points), apply < 5 ms.
 
 ## Bug Reports
 
