@@ -306,6 +306,7 @@ install(PROGRAMS
   scripts/test_footprint_adaptation.py
   scripts/posture_publisher.py
   scripts/pc2_to_ply.py
+  scripts/mission_goal_import.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
