@@ -103,6 +103,14 @@ def quat_yaw(q):
     return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
 
 
+def datum_transform(x, y, z, yaw):
+    """Static transform (t, q) of p_target = R(q) * p_source + t for a datum
+    (origin and heading of the target frame in the source frame):
+    p_target = Rz(-yaw) * (p_source - (x, y, z))."""
+    c, s = math.cos(yaw), math.sin(yaw)
+    return (-(c * x + s * y), -(-s * x + c * y), -z), yaw_quat(-yaw)
+
+
 def finite(*values):
     return all(v is not None and math.isfinite(v) for v in values)
 
@@ -305,6 +313,10 @@ class MissionGoalImport(Node):
         p('transform_mode', 'tf')             # tf | static | tf_then_static
         p('static_offset', [0.0, 0.0, 0.0])   # p_target = R(static_yaw) * p_source + offset
         p('static_yaw', 0.0)                  # [rad]
+        # Datum of the target frame in the source frame (site file key
+        # partner_frame_datum): [x, y, z, yaw], p_target = Rz(-yaw) * (p_source - (x, y, z)).
+        # Non-zero: replaces static_offset / static_yaw for the static transform.
+        p('datum', [0.0, 0.0, 0.0, 0.0])
         p('tf_timeout', 2.0)                  # [s]
         # Goal semantics
         p('yaw_in_degrees', False)
@@ -428,6 +440,9 @@ class MissionGoalImport(Node):
         return params
 
     def static_transform(self):
+        datum = [float(v) for v in list(self.get_parameter('datum').value) + [0.0] * 4][:4]
+        if any(datum):
+            return datum_transform(*datum)
         offset = list(self.get_parameter('static_offset').value) + [0.0, 0.0, 0.0]
         yaw = float(self.get_parameter('static_yaw').value)
         return (float(offset[0]), float(offset[1]), float(offset[2])), yaw_quat(yaw)
@@ -753,6 +768,8 @@ def main(argv=None):
                'trav map.')
     parser.add_argument('--file', help='import this goal file once and exit')
     parser.add_argument('--frame', help='source frame of the goals (overrides file/parameter)')
+    parser.add_argument('--datum', help='x,y,z,yaw of the planner frame origin in the source frame '
+                        '(site file partner_frame_datum); implies transform_mode static')
     parser.add_argument('--clear', action='store_true', help='clear the waypoint queue first')
     parser.add_argument('--no-push', action='store_true', help='do not push to the waypoint queue')
     parser.add_argument('--mission-out', help='write a UGV_NAV4D_MISSION_V2 file')
@@ -771,6 +788,11 @@ def main(argv=None):
         overrides.append(Parameter('mission_file_out', value=args.mission_out))
     if args.dry_run:
         overrides.append(Parameter('mission_file_out', value=''))
+    if args.datum:
+        datum = [float(v) for v in args.datum.replace(',', ' ').split()]
+        if len(datum) != 4:
+            parser.error('--datum needs 4 values: x,y,z,yaw')
+        overrides += [Parameter('datum', value=datum), Parameter('transform_mode', value='static')]
     if overrides:
         node.set_parameters(overrides)
 

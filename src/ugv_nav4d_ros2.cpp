@@ -2,6 +2,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "util_functions.hpp"
+#include "ply_datum.hpp"
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 
 #include <pcl/io/ply_io.h>
@@ -3893,21 +3894,22 @@ bool PathPlannerNode::loadPlyAsMLS(const std::string& path){
     if(path.find(".ply") != std::string::npos)
     {
         cloud = pcl::PointCloud<pcl::PointXYZ>::Ptr(new pcl::PointCloud<pcl::PointXYZ>());
-        pcl::PLYReader plyReader;
-        if(plyReader.read(path, *cloud) >= 0)
+        // world = Rz(mls_file_offset_yaw) * (p_file + mls_file_offset), in
+        // double precision from the file's own field type before the points
+        // become float: a PLY in a large-coordinate frame (UTM) keeps its
+        // resolution. It is the datum shift p_map = Rz(-yaw_d) * (p_file - d)
+        // with d = -mls_file_offset, yaw_d = -mls_file_offset_yaw.
+        const Eigen::Vector3d ply_offset(get_parameter("mls_file_offset_x").as_double(),
+                                         get_parameter("mls_file_offset_y").as_double(),
+                                         get_parameter("mls_file_offset_z").as_double());
+        const double ply_offset_yaw = get_parameter("mls_file_offset_yaw").as_double();
+        if(ugv_nav4d_ros2::loadCloudWithDatum(path, -ply_offset.x(), -ply_offset.y(), -ply_offset.z(),
+                                              -ply_offset_yaw, *cloud) >= 0)
         {
-            const Eigen::Vector3f ply_offset(
-                static_cast<float>(get_parameter("mls_file_offset_x").as_double()),
-                static_cast<float>(get_parameter("mls_file_offset_y").as_double()),
-                static_cast<float>(get_parameter("mls_file_offset_z").as_double()));
-            if (ply_offset.norm() > 1e-9f){
-                for (auto& pt : cloud->points){
-                    pt.x += ply_offset.x();
-                    pt.y += ply_offset.y();
-                    pt.z += ply_offset.z();
-                }
-                RCLCPP_INFO_STREAM(this->get_logger(), "Translated loaded PLY cloud by ("
-                                   << ply_offset.transpose() << ").");
+            if (ply_offset.norm() > 1e-9 || ply_offset_yaw != 0.0){
+                RCLCPP_INFO_STREAM(this->get_logger(), std::fixed << std::setprecision(3)
+                                   << "Loaded PLY cloud translated by (" << ply_offset.transpose()
+                                   << "), then rotated by yaw " << ply_offset_yaw << " rad.");
             }
             pcl::PointXYZ min, max; 
             pcl::getMinMax3D (*cloud, min, max); 
@@ -4081,6 +4083,10 @@ bool PathPlannerNode::loadMLSMapFromBin(const std::string& filename){
         const Eigen::Vector3d offset(get_parameter("mls_file_offset_x").as_double(),
                                      get_parameter("mls_file_offset_y").as_double(),
                                      get_parameter("mls_file_offset_z").as_double());
+        if (get_parameter("mls_file_offset_yaw").as_double() != 0.0){
+            RCLCPP_WARN(this->get_logger(), "mls_file_offset_yaw is only applied to .ply maps; "
+                        "ignored for this .bin map (translation only).");
+        }
         if (offset.norm() > 1e-9){
             // world = localFrame^-1 * grid, so shifting the map by +offset in
             // the world means composing the local frame with -offset.
@@ -4967,6 +4973,9 @@ void PathPlannerNode::declareParameters(){
     declare_parameter("mls_file_offset_x", 0.0, param_desc);
     declare_parameter("mls_file_offset_y", 0.0, param_desc);
     declare_parameter("mls_file_offset_z", 0.0, param_desc);
+    // Rotation about z after the translation (.ply only): world =
+    // Rz(yaw) * (p_file + offset). Ignored (with a warning) for .bin maps.
+    declare_parameter("mls_file_offset_yaw", 0.0, param_desc);
     // Grooming: live-tunable from the operator panel, so NOT the read-only
     // descriptor the file parameters above use.
     {

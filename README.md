@@ -213,6 +213,17 @@ via `/ugv_nav4d_ros2/waypoint_poses`; `clear_queue_first` calls
 `UGV_NAV4D_MISSION_V2` format including the planner's current zones
 (`mission_include_zones`), loadable with `/ugv_nav4d_ros2/load_mission`.
 
+Partner frame with a datum (e.g. UTM): the planner frame is the partner frame
+minus a datum `[x, y, z, yaw]` (origin and heading of the planner frame in the
+partner frame, `p = Rz(-yaw) * (p_partner - (x, y, z))`). With the static TF
+partner frame -> map published (the AMADEE launch does), the default
+`transform_mode: tf` handles it; without TF use the `datum` parameter or
+`--datum=x,y,z,yaw` (implies `transform_mode: static`; write it with `=` when
+the first value is negative). A PLY map in the partner frame is loaded with
+`mls_file_offset_x/y/z = -datum` and `mls_file_offset_yaw = -yaw`
+(world = `Rz(mls_file_offset_yaw) * (p_file + mls_file_offset)`, computed in
+double precision before the points become float; the yaw is .ply only).
+
 ## Live obstacle updates on a file-loaded map
 
 With `load_mls_from_file: true` the a-priori map (e.g. a partner's survey PLY)
