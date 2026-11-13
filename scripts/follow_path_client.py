@@ -76,6 +76,9 @@ class FollowPathClient(Node):
     # ~0.4 m short of the waypoint.
     SEGMENT_EXTENSION_M = 2.0
     SEGMENT_SKIP_SLACK_M = 0.5
+    # How much more remaining path the controller feedback may report than
+    # the skip limit (it lags by up to one control cycle before a stop)
+    SEGMENT_SKIP_FEEDBACK_SLACK_M = 3.0
     # Cusp anticipation: intermediate segments end at a direction change and
     # carry sacrificial extension stubs; completing them through the goal
     # checker overshoots the cusp (wide tolerance + braking + handoff
@@ -875,6 +878,19 @@ class FollowPathClient(Node):
         rx = tf.transform.translation.x
         ry = tf.transform.translation.y
         rz = tf.transform.translation.z
+        limit = self.SEGMENT_EXTENSION_M + self.SEGMENT_SKIP_SLACK_M
+        # The controller's feedback (remaining path length) must agree: on a
+        # route that returns to its start (a loop) the pose nearest the robot
+        # at the start is the END of the route, which alone would skip it all.
+        # Some slack, as the feedback is from the last cycle before the stop.
+        remaining_feedback = float(self.distance_remaining)
+        if remaining_feedback > limit + self.SEGMENT_SKIP_FEEDBACK_SLACK_M:
+            return False
+        if remaining_feedback <= 0.0:
+            # no feedback yet: ambiguous on a loop if the robot is also at the start
+            p0 = path.poses[0].pose.position
+            if math.hypot(p0.x - rx, p0.y - ry) <= limit:
+                return False
         # Nearest pose, same-level poses preferred (route overlapping itself
         # vertically must not match a pose on another storey).
         candidates = [i for i, p in enumerate(path.poses)
@@ -885,7 +901,6 @@ class FollowPathClient(Node):
             path.poses[i].pose.position.x - rx,
             path.poses[i].pose.position.y - ry))
         remaining = 0.0
-        limit = self.SEGMENT_EXTENSION_M + self.SEGMENT_SKIP_SLACK_M
         for i in range(nearest_idx, len(path.poses) - 1):
             remaining += self.pose_distance(path.poses[i], path.poses[i + 1])
             if remaining > limit:
