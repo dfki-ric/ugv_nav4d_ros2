@@ -9,7 +9,11 @@ the measurement. Prints PASS/FAIL per step; exit code 0 = all passed.
 Usage (planner must be running, e.g. ugv_nav4d.launch.py):
     ros2 run ugv_nav4d_ros2 test_footprint_adaptation.py
 
-WARNING: broadcasts TF for arter/wheel_*_link and arter/tool_link. Run it
+The frame names are read from the planner (robot_frame,
+footprint_wheel_frames in fl/fr/rl/rr order, first footprint_extra_frames
+entry as the tool frame), so the test follows the robot's config.
+
+WARNING: broadcasts TF for the planner's wheel and tool frames. Run it
 against a bench planner WITHOUT robot_state_publisher / a real robot on the
 same domain, otherwise the frames conflict.
 """
@@ -28,21 +32,20 @@ from std_srvs.srv import Trigger
 from tf2_ros import TransformBroadcaster
 
 PLANNER = '/ugv_nav4d_ros2'
-BASE = 'arter/base_link'
-
-# posture name -> {frame: (x, y)}
+# posture name -> {role: (x, y)}; roles are mapped to the planner's frames
 POSTURES = {
     'short': {
-        'arter/wheel_fl_link': (2.43, 1.5), 'arter/wheel_fr_link': (2.43, -1.5),
-        'arter/wheel_rl_link': (-2.43, 1.5), 'arter/wheel_rr_link': (-2.43, -1.5),
-        'arter/tool_link': (4.94, 0.0),
+        'wheel_fl': (2.43, 1.5), 'wheel_fr': (2.43, -1.5),
+        'wheel_rl': (-2.43, 1.5), 'wheel_rr': (-2.43, -1.5),
+        'tool': (4.94, 0.0),
     },
     'extended': {
-        'arter/wheel_fl_link': (3.0, 1.5), 'arter/wheel_fr_link': (3.0, -1.5),
-        'arter/wheel_rl_link': (-3.0, 1.5), 'arter/wheel_rr_link': (-3.0, -1.5),
-        'arter/tool_link': (6.5, 0.0),
+        'wheel_fl': (3.0, 1.5), 'wheel_fr': (3.0, -1.5),
+        'wheel_rl': (-3.0, 1.5), 'wheel_rr': (-3.0, -1.5),
+        'tool': (6.5, 0.0),
     },
 }
+WHEEL_ROLES = ('wheel_fl', 'wheel_fr', 'wheel_rl', 'wheel_rr')
 
 TOL = 0.05  # [m] comparison tolerance
 
@@ -51,7 +54,9 @@ class FootprintTester(Node):
     def __init__(self):
         super().__init__('footprint_adaptation_tester')
         self.tf_broadcaster = TransformBroadcaster(self)
-        self.posture = POSTURES['short']
+        self.posture = {}
+        self.base = None
+        self.frames = {}  # role -> frame name, filled from the planner
         self.create_timer(0.05, self.broadcast_posture)
 
         self.wheelbase = None
@@ -64,12 +69,14 @@ class FootprintTester(Node):
         self.failures = []
 
     def broadcast_posture(self):
+        if not self.base:
+            return
         now = self.get_clock().now().to_msg()
-        for frame, (x, y) in self.posture.items():
+        for role, (x, y) in self.posture.items():
             tf = TransformStamped()
             tf.header.stamp = now
-            tf.header.frame_id = BASE
-            tf.child_frame_id = frame
+            tf.header.frame_id = self.base
+            tf.child_frame_id = self.frames[role]
             tf.transform.translation.x = float(x)
             tf.transform.translation.y = float(y)
             tf.transform.rotation.w = 1.0
@@ -109,6 +116,27 @@ class FootprintTester(Node):
             return None
         return [v.double_value for v in future.result().values]
 
+    def load_frames(self):
+        future = self.param_client.get_parameters(
+            ['robot_frame', 'footprint_wheel_frames', 'footprint_extra_frames'])
+        rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
+        if future.result() is None or len(future.result().values) != 3:
+            self.failures.append('could not read the planner frame parameters')
+            return False
+        robot, wheels, extras = future.result().values
+        self.base = robot.string_value
+        wheels = list(wheels.string_array_value)
+        if len(wheels) != 4:
+            self.failures.append(f'footprint_wheel_frames needs 4 entries, got {wheels}')
+            return False
+        self.frames = dict(zip(WHEEL_ROLES, wheels))
+        extras = [f for f in extras.string_array_value if f and f != self.base]
+        if extras:
+            self.frames['tool'] = extras[0]
+        print(f'frames: base {self.base}, ' +
+              ', '.join(f'{r}={f}' for r, f in self.frames.items()))
+        return True
+
     def call_update(self):
         future = self.update_client.call_async(Trigger.Request())
         rclpy.spin_until_future_complete(self, future, timeout_sec=30.0)
@@ -124,7 +152,7 @@ class FootprintTester(Node):
         front, rear, side = margins
         xs = [x for x, _ in posture.values()]
         ys = [abs(y) for _, y in posture.values()]
-        wheel_xs = [x for f, (x, _) in posture.items() if 'wheel' in f]
+        wheel_xs = [x for role, (x, _) in posture.items() if role in WHEEL_ROLES]
         min_x, max_x = min(xs) - rear, max(xs) + front
         return {
             'wheelbase': max(wheel_xs) - min(wheel_xs),
@@ -137,7 +165,7 @@ class FootprintTester(Node):
         }
 
     def run_posture(self, name, margins, press_button):
-        posture = POSTURES[name]
+        posture = {role: xy for role, xy in POSTURES[name].items() if role in self.frames}
         expected = self.expected_for(posture, margins)
         print(f'\n=== posture "{name}" (expect wheelbase {expected["wheelbase"]:.2f} m)')
         self.posture = posture
@@ -171,6 +199,8 @@ class FootprintTester(Node):
             return
         if not self.param_client.wait_for_services(timeout_sec=10.0):
             self.failures.append('parameter services unavailable')
+            return
+        if not self.load_frames():
             return
         params = self.get_params(['footprint_margin_front', 'footprint_margin_rear',
                                   'footprint_margin_y'])

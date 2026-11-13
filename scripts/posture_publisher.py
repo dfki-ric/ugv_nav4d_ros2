@@ -26,7 +26,12 @@ from rcl_interfaces.msg import FloatingPointRange, ParameterDescriptor
 from geometry_msgs.msg import TransformStamped
 from tf2_ros import TransformBroadcaster
 
-BASE = 'arter/base_link'
+# Generic defaults; override via the base_frame / wheel_frames / tool_frame
+# parameters to match the planner's robot_frame, footprint_wheel_frames and
+# footprint_extra_frames.
+DEFAULT_BASE = 'base_link'
+DEFAULT_WHEEL_FRAMES = ['wheel_fl_link', 'wheel_fr_link', 'wheel_rl_link', 'wheel_rr_link']
+DEFAULT_TOOL_FRAME = 'tool_link'
 
 
 def ranged(desc, lo, hi, step=0.01):
@@ -38,6 +43,16 @@ def ranged(desc, lo, hi, step=0.01):
 class PosturePublisher(Node):
     def __init__(self):
         super().__init__('footprint_posture_publisher')
+        self.declare_parameter('base_frame', DEFAULT_BASE)
+        # Wheel frames in the order front-left, front-right, rear-left, rear-right
+        self.declare_parameter('wheel_frames', DEFAULT_WHEEL_FRAMES)
+        # Tool/extra frame driven by tool_x/tool_y; '' = do not publish one
+        self.declare_parameter('tool_frame', DEFAULT_TOOL_FRAME)
+        self.base = self.get_parameter('base_frame').value
+        self.wheel_frames = list(self.get_parameter('wheel_frames').value)
+        if len(self.wheel_frames) != 4:
+            raise ValueError('wheel_frames needs exactly 4 entries (fl, fr, rl, rr)')
+        self.tool_frame = self.get_parameter('tool_frame').value
         self.declare_parameter('wheelbase', 4.86,
                                ranged('distance front<->rear wheel centers [m]', 2.0, 8.0))
         self.declare_parameter('track_width', 3.0,
@@ -45,9 +60,9 @@ class PosturePublisher(Node):
         self.declare_parameter('wheelbase_center_x', 0.0,
                                ranged('x of the wheelbase midpoint relative to base_link [m]', -2.0, 2.0))
         self.declare_parameter('tool_x', 4.94,
-                               ranged('tool_link x (boom extension) [m]', 0.0, 8.0))
+                               ranged('tool frame x (boom extension) [m]', 0.0, 8.0))
         self.declare_parameter('tool_y', 0.0,
-                               ranged('tool_link y (boom swing) [m]', -3.0, 3.0))
+                               ranged('tool frame y (boom swing) [m]', -3.0, 3.0))
         # Fake localization: map -> base_link, so RViz (fixed frame map) can
         # display everything and the planner's pose lookup succeeds on the
         # bench. The sliders drive the robot around the map.
@@ -90,18 +105,20 @@ class PosturePublisher(Node):
         tool_x = values['tool_x']
         tool_y = values['tool_y']
 
+        fl, fr, rl, rr = self.wheel_frames
         frames = {
-            'arter/wheel_fl_link': (center + wheelbase / 2.0, track / 2.0),
-            'arter/wheel_fr_link': (center + wheelbase / 2.0, -track / 2.0),
-            'arter/wheel_rl_link': (center - wheelbase / 2.0, track / 2.0),
-            'arter/wheel_rr_link': (center - wheelbase / 2.0, -track / 2.0),
-            'arter/tool_link': (tool_x, tool_y),
+            fl: (center + wheelbase / 2.0, track / 2.0),
+            fr: (center + wheelbase / 2.0, -track / 2.0),
+            rl: (center - wheelbase / 2.0, track / 2.0),
+            rr: (center - wheelbase / 2.0, -track / 2.0),
         }
+        if self.tool_frame:
+            frames[self.tool_frame] = (tool_x, tool_y)
         now = self.get_clock().now().to_msg()
         for frame, (x, y) in frames.items():
             tf = TransformStamped()
             tf.header.stamp = now
-            tf.header.frame_id = BASE
+            tf.header.frame_id = self.base
             tf.child_frame_id = frame
             tf.transform.translation.x = float(x)
             tf.transform.translation.y = float(y)
@@ -111,7 +128,7 @@ class PosturePublisher(Node):
         pose = TransformStamped()
         pose.header.stamp = now
         pose.header.frame_id = 'map'
-        pose.child_frame_id = BASE
+        pose.child_frame_id = self.base
         pose.transform.translation.x = float(values['robot_x'])
         pose.transform.translation.y = float(values['robot_y'])
         yaw = float(values['robot_yaw'])

@@ -16,7 +16,7 @@ namespace ugv_nav4d_ros2::ugv_nav4d_ros2_jump_to_robot_tool
 JumpToRobotTool::JumpToRobotTool()
 {
     frame_property_ = new rviz_common::properties::StringProperty(
-        "Robot frame", "arter/base_link",
+        "Robot frame", "base_link",
         "TF frame the view jumps to when the tool is triggered.",
         getPropertyContainer());
 }

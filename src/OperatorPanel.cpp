@@ -34,10 +34,10 @@ namespace ugv_nav4d_ros2
 namespace ugv_nav4d_ros2_operator_panel
 {
 
-//Drive controllers the follower needs; activating an already-active
-//controller is a BEST_EFFORT no-op, so this set is safe to (re)apply.
-static const QStringList kNavigationControllers = {
-    "steer_position_controller", "wheel_velocity_controller", "steering_mode_controller"};
+//Drive controllers the follower needs (navigation_controllers_) are robot
+//specific: set via the planner's operator_panel.navigation_controllers
+//parameter or the panel's RViz config. Activating an already-active
+//controller is a BEST_EFFORT no-op, so the set is safe to (re)apply.
 
 OperatorPanel::OperatorPanel(QWidget* parent)
 : rviz_common::Panel(parent)
@@ -129,7 +129,7 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     checks_layout_ = new QGridLayout;
     checks_group_->setLayout(checks_layout_);
 
-    // ros2_control controllers of /arter/ros_control/controller_manager:
+    // ros2_control controllers of the configured controller_manager:
     // checked = active. Toggling a box activates/deactivates that controller
     // (BEST_EFFORT), replacing the switch_controllers shell script for the
     // common field cases.
@@ -143,9 +143,8 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     auto* controllers_buttons = new QHBoxLayout;
     refresh_controllers_button_ = new QPushButton("Refresh");
     nav_controllers_button_ = new QPushButton("Enable navigation set");
-    nav_controllers_button_->setToolTip(
-        "Activate steer_position_controller, wheel_velocity_controller and "
-        "steering_mode_controller in one switch.");
+    nav_controllers_button_->setToolTip("No navigation controllers configured.");
+    nav_controllers_button_->setEnabled(false);
     controllers_buttons->addWidget(refresh_controllers_button_);
     controllers_buttons->addWidget(nav_controllers_button_);
     controllers_box->addLayout(controllers_buttons);
@@ -621,7 +620,7 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     connect(refresh_controllers_button_, &QPushButton::clicked, this,
             &OperatorPanel::refreshControllers);
     connect(nav_controllers_button_, &QPushButton::clicked, this, [this]() {
-        switchControllers(kNavigationControllers, {}, "Enable navigation controllers");
+        switchControllers(navigation_controllers_, {}, "Enable navigation controllers");
     });
     updateExecuteEnabled();
 }
@@ -823,17 +822,7 @@ void OperatorPanel::onInitialize()
                 groom_check_->setChecked(on);
             }, Qt::QueuedConnection);
         });
-    cmd_vel_sub_ = node_->create_subscription<geometry_msgs::msg::Twist>(
-        "/arter/mcs/cmd_vel", rclcpp::QoS(10),
-        [this](const geometry_msgs::msg::Twist::SharedPtr msg)
-        {
-            const QString text = QString("cmd_vel: %1 m/s | %2 rad/s")
-                .arg(msg->linear.x, 0, 'f', 2)
-                .arg(msg->angular.z, 0, 'f', 2);
-            QMetaObject::invokeMethod(this, [this, text]() {
-                cmd_vel_label_->setText(text);
-            }, Qt::QueuedConnection);
-        });
+    applyCmdVelTopic(cmd_vel_topic_);
     bag_status_sub_ = node_->create_subscription<std_msgs::msg::String>(
         "/ugv_nav4d_ros2/bag_recorder_status", rclcpp::QoS(1).transient_local(),
         [this](const std_msgs::msg::String::SharedPtr msg)
@@ -935,14 +924,207 @@ void OperatorPanel::onInitialize()
     save_mission_client_ = node_->create_client<ugv_nav4d_ros2::srv::MissionFile>("/ugv_nav4d_ros2/save_mission");
     load_mission_client_ = node_->create_client<ugv_nav4d_ros2::srv::MissionFile>("/ugv_nav4d_ros2/load_mission");
 
-    list_controllers_client_ = node_->create_client<controller_manager_msgs::srv::ListControllers>(
-        "/arter/ros_control/controller_manager/list_controllers");
-    switch_controller_client_ = node_->create_client<controller_manager_msgs::srv::SwitchController>(
-        "/arter/ros_control/controller_manager/switch_controller");
+    applyControllerManager(controller_manager_);
+    applyNavigationControllers(navigation_controllers_);
     // Controllers are queried ON DEMAND only (Refresh button, and after a
     // switch request): a periodic ListControllers poll would cost a service
     // round-trip over the WiFi hop every few seconds for information the
     // operator rarely watches.
+
+    // Robot-specific panel settings from the planner's operator_panel.*
+    // parameters; retried until the planner answers once (it may start after
+    // RViz). A planner without these parameters leaves the defaults.
+    panel_param_timer_ = new QTimer(this);
+    connect(panel_param_timer_, &QTimer::timeout, this, &OperatorPanel::requestPanelParameters);
+    panel_param_timer_->start(3000);
+    requestPanelParameters();
+}
+
+void OperatorPanel::requestPanelParameters()
+{
+    if (panel_parameters_received_)
+    {
+        panel_param_timer_->stop();
+        return;
+    }
+    if (!planner_param_client_ || !planner_param_client_->service_is_ready())
+    {
+        return;
+    }
+    planner_param_client_->get_parameters(
+        {"operator_panel.controller_manager", "operator_panel.navigation_controllers",
+         "operator_panel.cmd_vel_topic"},
+        [this, guard = QPointer<OperatorPanel>(this)](
+            std::shared_future<std::vector<rclcpp::Parameter>> future)
+        {
+            if (!guard)
+            {
+                return;
+            }
+            std::vector<rclcpp::Parameter> params;
+            try
+            {
+                params = future.get();
+            }
+            catch (const std::exception&)
+            {
+                return;
+            }
+            // Any answer (even an empty one from a planner that does not
+            // declare these parameters) ends the polling.
+            QString manager;
+            QStringList controllers;
+            QString cmd_vel;
+            bool has_manager = false;
+            bool has_controllers = false;
+            bool has_cmd_vel = false;
+            for (const auto& param : params)
+            {
+                if (param.get_name() == "operator_panel.controller_manager" &&
+                    param.get_type() == rclcpp::ParameterType::PARAMETER_STRING)
+                {
+                    manager = QString::fromStdString(param.as_string());
+                    has_manager = true;
+                }
+                else if (param.get_name() == "operator_panel.navigation_controllers" &&
+                         param.get_type() == rclcpp::ParameterType::PARAMETER_STRING_ARRAY)
+                {
+                    for (const auto& name : param.as_string_array())
+                    {
+                        controllers.append(QString::fromStdString(name));
+                    }
+                    has_controllers = true;
+                }
+                else if (param.get_name() == "operator_panel.cmd_vel_topic" &&
+                         param.get_type() == rclcpp::ParameterType::PARAMETER_STRING)
+                {
+                    cmd_vel = QString::fromStdString(param.as_string());
+                    has_cmd_vel = true;
+                }
+            }
+            QMetaObject::invokeMethod(this,
+                [this, manager, controllers, cmd_vel, has_manager, has_controllers, has_cmd_vel]() {
+                    panel_parameters_received_ = true;
+                    if (panel_param_timer_)
+                    {
+                        panel_param_timer_->stop();
+                    }
+                    if (has_manager && !controller_manager_from_config_)
+                    {
+                        applyControllerManager(manager);
+                    }
+                    if (has_controllers && !navigation_controllers_from_config_)
+                    {
+                        applyNavigationControllers(controllers);
+                    }
+                    if (has_cmd_vel && !cmd_vel_topic_from_config_)
+                    {
+                        applyCmdVelTopic(cmd_vel);
+                    }
+                }, Qt::QueuedConnection);
+        });
+}
+
+void OperatorPanel::applyControllerManager(const QString& controller_manager)
+{
+    QString manager = controller_manager.trimmed();
+    while (manager.size() > 1 && manager.endsWith('/'))
+    {
+        manager.chop(1);
+    }
+    controller_manager_ = manager;
+    if (!node_)
+    {
+        return;  // clients are created in onInitialize
+    }
+    if (manager.isEmpty())
+    {
+        list_controllers_client_.reset();
+        switch_controller_client_.reset();
+        controllers_status_label_->setText("Controller switching disabled (no controller_manager configured).");
+        refresh_controllers_button_->setEnabled(false);
+    }
+    else
+    {
+        try
+        {
+            list_controllers_client_ = node_->create_client<controller_manager_msgs::srv::ListControllers>(
+                (manager + "/list_controllers").toStdString());
+            switch_controller_client_ = node_->create_client<controller_manager_msgs::srv::SwitchController>(
+                (manager + "/switch_controller").toStdString());
+            controllers_status_label_->setText(
+                QString("%1: press Refresh to query controllers").arg(manager));
+            refresh_controllers_button_->setEnabled(true);
+        }
+        catch (const std::exception& e)
+        {
+            list_controllers_client_.reset();
+            switch_controller_client_.reset();
+            controllers_status_label_->setText(
+                QString("Invalid controller_manager \"%1\": %2").arg(manager, e.what()));
+            refresh_controllers_button_->setEnabled(false);
+        }
+    }
+    // Checkboxes of the previous controller_manager are stale.
+    for (auto it = controller_checks_.begin(); it != controller_checks_.end(); ++it)
+    {
+        controllers_layout_->removeWidget(it.value());
+        it.value()->deleteLater();
+    }
+    controller_checks_.clear();
+    applyNavigationControllers(navigation_controllers_);
+}
+
+void OperatorPanel::applyNavigationControllers(const QStringList& controllers)
+{
+    navigation_controllers_.clear();
+    for (const auto& name : controllers)
+    {
+        if (!name.trimmed().isEmpty())
+        {
+            navigation_controllers_.append(name.trimmed());
+        }
+    }
+    const bool usable = !navigation_controllers_.isEmpty() && !controller_manager_.isEmpty();
+    nav_controllers_button_->setEnabled(usable);
+    nav_controllers_button_->setToolTip(usable
+        ? QString("Activate %1 in one switch (also done automatically on Execute/Resume).")
+              .arg(navigation_controllers_.join(", "))
+        : QString("No navigation controllers configured (operator_panel.navigation_controllers)."));
+}
+
+void OperatorPanel::applyCmdVelTopic(const QString& topic)
+{
+    cmd_vel_topic_ = topic.trimmed();
+    if (!node_)
+    {
+        return;
+    }
+    cmd_vel_sub_.reset();
+    if (cmd_vel_topic_.isEmpty())
+    {
+        cmd_vel_label_->setText("cmd_vel: (no topic configured)");
+        return;
+    }
+    cmd_vel_label_->setText(QString("cmd_vel (%1): (none)").arg(cmd_vel_topic_));
+    try
+    {
+        cmd_vel_sub_ = node_->create_subscription<geometry_msgs::msg::Twist>(
+            cmd_vel_topic_.toStdString(), rclcpp::QoS(10),
+            [this](const geometry_msgs::msg::Twist::SharedPtr msg)
+            {
+                const QString text = QString("cmd_vel: %1 m/s | %2 rad/s")
+                    .arg(msg->linear.x, 0, 'f', 2)
+                    .arg(msg->angular.z, 0, 'f', 2);
+                QMetaObject::invokeMethod(this, [this, text]() {
+                    cmd_vel_label_->setText(text);
+                }, Qt::QueuedConnection);
+            });
+    }
+    catch (const std::exception& e)
+    {
+        cmd_vel_label_->setText(QString("cmd_vel: invalid topic \"%1\": %2").arg(cmd_vel_topic_, e.what()));
+    }
 }
 
 void OperatorPanel::setStatusText(const QString& text)
@@ -1070,7 +1252,7 @@ void OperatorPanel::refreshControllers()
     if (!list_controllers_client_->service_is_ready())
     {
         controllers_status_label_->setText(
-            "controller_manager unavailable (/arter/ros_control/controller_manager)");
+            QString("controller_manager unavailable (%1)").arg(controller_manager_));
         for (auto it = controller_checks_.cbegin(); it != controller_checks_.cend(); ++it)
         {
             it.value()->setEnabled(false);
@@ -1178,6 +1360,21 @@ void OperatorPanel::switchControllers(const QStringList& activate, const QString
 void OperatorPanel::save(rviz_common::Config config) const
 {
     rviz_common::Panel::save(config);
+    // Only keys that came from the RViz config are written back, so a config
+    // saved without them keeps following the planner's operator_panel.*
+    // parameters.
+    if (controller_manager_from_config_)
+    {
+        config.mapSetValue("controller_manager", controller_manager_);
+    }
+    if (navigation_controllers_from_config_)
+    {
+        config.mapSetValue("navigation_controllers", navigation_controllers_.join(","));
+    }
+    if (cmd_vel_topic_from_config_)
+    {
+        config.mapSetValue("cmd_vel_topic", cmd_vel_topic_);
+    }
     rviz_common::Config checks = config.mapMakeChild("gating_checks");
     for (auto it = readiness_checks_.cbegin(); it != readiness_checks_.cend(); ++it)
     {
@@ -1188,6 +1385,26 @@ void OperatorPanel::save(rviz_common::Config config) const
 void OperatorPanel::load(const rviz_common::Config& config)
 {
     rviz_common::Panel::load(config);
+    // Robot-specific endpoints; these override the planner's operator_panel.*
+    // parameters. navigation_controllers is a comma-separated list; an empty
+    // value disables the automatic switch (empty controller_manager disables
+    // the controllers group entirely).
+    QString value;
+    if (config.mapGetString("controller_manager", &value))
+    {
+        controller_manager_from_config_ = true;
+        applyControllerManager(value);
+    }
+    if (config.mapGetString("navigation_controllers", &value))
+    {
+        navigation_controllers_from_config_ = true;
+        applyNavigationControllers(value.split(',', Qt::SkipEmptyParts));
+    }
+    if (config.mapGetString("cmd_vel_topic", &value))
+    {
+        cmd_vel_topic_from_config_ = true;
+        applyCmdVelTopic(value);
+    }
     const rviz_common::Config checks = config.mapGetChild("gating_checks");
     if (!checks.isValid())
     {
@@ -1536,12 +1753,13 @@ void OperatorPanel::activateNavigationControllers(const QString& context)
     //by the switch round-trip. BEST_EFFORT makes the activation a no-op when
     //they already run; without a controller_manager (bench/sim) the switch is
     //skipped entirely.
-    if (!switch_controller_client_ || !switch_controller_client_->service_is_ready())
+    if (navigation_controllers_.isEmpty() ||
+        !switch_controller_client_ || !switch_controller_client_->service_is_ready())
     {
         return;
     }
     auto request = std::make_shared<controller_manager_msgs::srv::SwitchController::Request>();
-    for (const auto& name : kNavigationControllers)
+    for (const auto& name : navigation_controllers_)
     {
         request->activate_controllers.push_back(name.toStdString());
     }

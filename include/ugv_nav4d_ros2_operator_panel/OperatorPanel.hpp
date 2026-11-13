@@ -8,6 +8,7 @@
 #include <std_srvs/srv/set_bool.hpp>
 #include <geometry_msgs/msg/pose_array.hpp>
 #include <geometry_msgs/msg/twist.hpp>
+#include <QTimer>
 #include <controller_manager_msgs/srv/list_controllers.hpp>
 #include <controller_manager_msgs/srv/switch_controller.hpp>
 
@@ -101,6 +102,13 @@ private:
     void applyControllerStates(const QVector<QPair<QString, QString>>& states);
     void switchControllers(const QStringList& activate, const QStringList& deactivate,
                            const QString& actionName);
+    // Robot-specific endpoints (controller_manager, navigation controller
+    // set, cmd_vel topic): RViz config keys win, else the planner's
+    // operator_panel.* parameters, else generic defaults.
+    void applyControllerManager(const QString& controller_manager);
+    void applyNavigationControllers(const QStringList& controllers);
+    void applyCmdVelTopic(const QString& topic);
+    void requestPanelParameters();
     void waitForRecoveryStop(int attempts_remaining);
     void requestNativeRecovery();
     void finishRecovery(const QString& status);
@@ -184,6 +192,15 @@ private:
     // Checkbox states restored from the RViz config before the checkboxes
     // exist (they are created lazily from the first SystemHealth message).
     QMap<QString, bool> saved_check_states_;
+
+    QString controller_manager_{"/controller_manager"};
+    QStringList navigation_controllers_;
+    QString cmd_vel_topic_{"/cmd_vel"};
+    bool controller_manager_from_config_{false};
+    bool navigation_controllers_from_config_{false};
+    bool cmd_vel_topic_from_config_{false};
+    bool panel_parameters_received_{false};
+    QTimer* panel_param_timer_{nullptr};
 
     rclcpp::Node::SharedPtr node_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_sub_;

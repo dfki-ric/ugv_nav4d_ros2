@@ -4967,14 +4967,13 @@ void PathPlannerNode::declareParameters(){
     // margins cover the body/tool overhang beyond the wheel centers and the
     // wheel dimensions themselves; calibrate them so the result matches the
     // measured machine at a known wheelbase.
+    // Generic defaults; set the robot's real wheel link names in the config.
     declare_parameter("footprint_wheel_frames", std::vector<std::string>{
-        "arter/wheel_fl_link", "arter/wheel_fr_link",
-        "arter/wheel_rl_link", "arter/wheel_rr_link"});
+        "wheel_fl_link", "wheel_fr_link", "wheel_rl_link", "wheel_rr_link"});
     // Additional frames included in the footprint envelope but not in the
-    // wheelbase: the tool mount covers the manipulator/shovel at its LIVE
-    // pose. All tools attach under tool_link (see attach_tool.xacro).
-    declare_parameter("footprint_extra_frames", std::vector<std::string>{
-        "arter/tool_link"});
+    // wheelbase, e.g. a tool mount so a manipulator/shovel is covered at its
+    // LIVE pose. Default: none.
+    declare_parameter("footprint_extra_frames", std::vector<std::string>{});
     // Margins beyond the measured frames, per side: front = shovel/tool extent
     // beyond tool_link, rear = body extent beyond the rear wheel centers.
     // Calibrate so the published polygon hugs the real machine.
@@ -4984,6 +4983,18 @@ void PathPlannerNode::declareParameters(){
     // Period [s] for publishing the measured wheelbase (Float32), the
     // footprint polygon and the RViz markers; <= 0 disables the publisher.
     declare_parameter("footprint_publish_period", 0.1);
+
+    // Operator panel (RViz) settings, read by the panel from this node so
+    // they live in the robot's planner config. An RViz config key of the same
+    // name (without the prefix) in the panel section overrides them.
+    //  controller_manager: ros2_control controller_manager node; empty = the
+    //    panel never lists/switches controllers.
+    //  navigation_controllers: controllers activated by "Enable navigation
+    //    set" and before Execute/Resume; empty = no automatic switch.
+    //  cmd_vel_topic: Twist topic shown in the panel's cmd_vel line.
+    declare_parameter("operator_panel.controller_manager", std::string("/controller_manager"));
+    declare_parameter("operator_panel.navigation_controllers", std::vector<std::string>{});
+    declare_parameter("operator_panel.cmd_vel_topic", std::string("/cmd_vel"));
 }
 
 void PathPlannerNode::updateParameters(){

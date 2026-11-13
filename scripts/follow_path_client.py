@@ -134,7 +134,7 @@ class FollowPathClient(Node):
         # written to disk; the index->path map is published latched so the
         # planner persists it into the mission file on save_mission.
         self.declare_parameter('waypoint_photo_topic',
-                               '/arter/prosilica_left/image_raw/compressed')
+                               '/camera/image_raw/compressed')
         self.declare_parameter('waypoint_photo_dir', '/opt/workspace/missions/photos')
         self.latest_photo_msg = None
         self.latest_photo_wall = 0.0

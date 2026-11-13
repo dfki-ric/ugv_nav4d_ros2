@@ -11,7 +11,10 @@ State is published latched on /ugv_nav4d_ros2/bag_recorder_status, so a
 freshly opened panel immediately shows whether a recording is running.
 
 The topic selection is regex-based: everything under the planner and
-follow-path namespaces plus TF and the pose/command sources. The input
+follow-path namespaces plus TF, /rosout and the robot-specific pose/command
+sources from the extra_topics parameter (default /cmd_vel, /odom; set the
+robot's real cmd_vel/odometry topics in the config, e.g. for Artemis 2
+['/artemis2/cmd_vel', '/artemis2/odometry', '/artemis2/rko_lio/odom']). The input
 point cloud is included by default (it is what map bugs need for
 reproduction) and can be disabled via the record_pointcloud parameter
 when disk space is tight.
@@ -34,14 +37,15 @@ TOPIC_REGEX = (
     '|/follow_path_client/.*'
     '|/follow_path/_action/.*'
 )
-EXPLICIT_TOPICS = [
+BASE_TOPICS = [
     '/tf',
     '/tf_static',
-    '/arter/mcs/cmd_vel',
-    '/arter/state/gnss_odometry',
-    '/arter/state/kinematic_odometry',
-    '/arter/state/wheel_odometry',
     '/rosout',
+]
+# Robot-specific command/odometry topics (extra_topics parameter default).
+DEFAULT_EXTRA_TOPICS = [
+    '/cmd_vel',
+    '/odom',
 ]
 
 
@@ -51,6 +55,10 @@ class BagRecorder(Node):
         self.declare_parameter('output_dir', '/opt/workspace/bags')
         self.declare_parameter('record_pointcloud', True)
         self.declare_parameter('pointcloud_topic', '/ugv_nav4d_ros2/pointcloud')
+        # Extra topics recorded besides the planner/follower namespaces, TF and
+        # /rosout. Entries that are empty strings are ignored (YAML cannot
+        # express an empty string list; use [''] to record no extra topics).
+        self.declare_parameter('extra_topics', DEFAULT_EXTRA_TOPICS)
 
         self.process = None
         self.bag_path = ''
@@ -81,6 +89,14 @@ class BagRecorder(Node):
                 total += os.path.getsize(os.path.join(self.bag_path, name))
         return total / 1e6
 
+    def explicit_topics(self):
+        topics = list(BASE_TOPICS)
+        for topic in self.get_parameter('extra_topics').value or []:
+            topic = str(topic).strip()
+            if topic and topic not in topics:
+                topics.append(topic)
+        return topics
+
     def running(self):
         return self.process is not None and self.process.poll() is None
 
@@ -105,7 +121,7 @@ class BagRecorder(Node):
         self.bag_path = os.path.join(out_dir, f'nav_{stamp}')
 
         cmd = ['ros2', 'bag', 'record', '-o', self.bag_path,
-               '--regex', TOPIC_REGEX] + EXPLICIT_TOPICS
+               '--regex', TOPIC_REGEX] + self.explicit_topics()
         if not self.get_parameter('record_pointcloud').value:
             cmd += ['--exclude-topics',
                     self.get_parameter('pointcloud_topic').value]

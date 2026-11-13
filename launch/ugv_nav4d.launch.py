@@ -86,6 +86,8 @@ def generate_launch_description():
             executable="bag_recorder.py",
             name="nav_bag_recorder",
             output="screen",
+            # extra_topics (robot cmd_vel/odometry) from the nav_bag_recorder section
+            parameters=[LaunchConfiguration("main_param_file")],
         )
     )
 

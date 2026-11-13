@@ -99,6 +99,9 @@ ugv_nav4d_ros2:
     # all tools (shovels, grippers) attach under tool_link, so the live
     # manipulator pose is covered. footprint_margin_x then only needs to span
     # the tool/body extent BEYOND these frames.
+    # Robot-specific frame names (this file carries the ARTER values; the
+    # node defaults are generic: wheel_{fl,fr,rl,rr}_link, no extra frames).
+    footprint_wheel_frames: ["arter/wheel_fl_link", "arter/wheel_fr_link", "arter/wheel_rl_link", "arter/wheel_rr_link"]
     footprint_extra_frames: ["arter/tool_link"]
     # Per-side margins beyond the measured frames: front = shovel extent past
     # tool_link, rear = body past the rear wheel centers, y = half-width past
@@ -122,6 +125,13 @@ ugv_nav4d_ros2:
     #Trajectory Extension:
     extend_trajectory: true
     extension_distance: 2.0
+    # Operator panel (RViz) robot-specific endpoints (ARTER values; node
+    # defaults: /controller_manager, no navigation controllers, /cmd_vel).
+    # Empty controller_manager = the panel never lists/switches controllers.
+    operator_panel:
+      controller_manager: "/arter/ros_control/controller_manager"
+      navigation_controllers: ["steer_position_controller", "wheel_velocity_controller", "steering_mode_controller"]
+      cmd_vel_topic: "/arter/mcs/cmd_vel"
 
 ugv_nav4d_follow_path_client:
   ros__parameters:
@@ -133,6 +143,15 @@ ugv_nav4d_follow_path_client:
     # Live-tunable: ros2 param set /ugv_nav4d_follow_path_client max_path_deviation_m 3.0
     max_path_deviation_m: 2.0
     deviation_breaches_to_pause: 2
+    # Camera frame saved on every waypoint pause (ARTER value; node default
+    # /camera/image_raw/compressed)
+    waypoint_photo_topic: "/arter/prosilica_left/image_raw/compressed"
+
+nav_bag_recorder:
+  ros__parameters:
+    # Robot command/odometry topics recorded besides the planner/follower
+    # namespaces, TF and /rosout (ARTER values; node default /cmd_vel, /odom)
+    extra_topics: ["/arter/mcs/cmd_vel", "/arter/state/gnss_odometry", "/arter/state/kinematic_odometry", "/arter/state/wheel_odometry"]
 
 ugv_nav4d_field_operations:
   ros__parameters:
