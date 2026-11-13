@@ -65,6 +65,8 @@ class FollowPathClient(Node):
     # body-frame height convention, so same level agrees within slope and
     # calibration error while other storeys differ by meters.
     LEVEL_Z_WINDOW_M = 2.0
+    # Resume: a trimmed start farther than this from the robot means stale feedback
+    RESUME_START_TOLERANCE_M = 3.0
     # Resume-skip: if the along-path remainder of the current segment is no
     # more than the trajectory extension (mirrors the planner's
     # extension_distance) plus slack, everything left is extension stubs the
@@ -84,7 +86,9 @@ class FollowPathClient(Node):
     CUSP_RECEDE_M = 0.3
     # Closest-approach tracker for the cusp advance (per goal; reset on send).
     cusp_min_dist = None
-    ROBOT_FRAME = 'arter/base_link'
+    # Robot base frame for the pose lookups (deviation watchdog, cusp
+    # advance, resume trimming); overridden by the robot_frame parameter
+    ROBOT_FRAME = 'base_link'
 
     def __init__(self):
         super().__init__('follow_path_client')
@@ -193,6 +197,7 @@ class FollowPathClient(Node):
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.ROBOT_FRAME = self.declare_parameter('robot_frame', self.ROBOT_FRAME).value
         self.declare_parameter('max_path_deviation_m', self.MAX_PATH_DEVIATION_M)
         self.declare_parameter('deviation_breaches_to_pause', self.DEVIATION_BREACHES_TO_PAUSE)
         # Live deviation readout for RViz: text + a line from the robot to the
@@ -392,21 +397,50 @@ class FollowPathClient(Node):
         the robot and briefly drive backwards. The last action feedback's
         distance_to_goal is the remaining path length, so keep only that much
         (plus a short tail so a slightly stale value still overlaps the
-        robot). Falls back to the full path if no feedback arrived yet.
+        robot). If that start is more than RESUME_START_TOLERANCE_M away from
+        the robot (stale feedback), the segment is trimmed at the pose nearest
+        the robot instead. Falls back to the full path if neither is possible.
         """
         path, label = self.current_item
-        remaining = float(self.distance_remaining)
-        if remaining <= 0.0 or len(path.poses) < 3:
+        if len(path.poses) < 3:
             return path
-
-        keep = remaining + 0.5
-        accumulated = 0.0
         start_idx = 0
-        for i in range(len(path.poses) - 1, 0, -1):
-            accumulated += self.pose_distance(path.poses[i - 1], path.poses[i])
-            if accumulated >= keep:
-                start_idx = i - 1
-                break
+        remaining = float(self.distance_remaining)
+        keep = remaining + 0.5
+        if remaining > 0.0:
+            accumulated = 0.0
+            for i in range(len(path.poses) - 1, 0, -1):
+                accumulated += self.pose_distance(path.poses[i - 1], path.poses[i])
+                if accumulated >= keep:
+                    start_idx = i - 1
+                    break
+
+        # The feedback can be stale (e.g. the rover was moved or driven after a
+        # stop); then the trimmed start is far from the robot, the controller
+        # finds no pose near it and aborts ("Resulting plan has 0 poses").
+        # Check against the robot position and trim at the nearest pose instead.
+        robot = None
+        if path.header.frame_id:
+            try:
+                tf = self.tf_buffer.lookup_transform(path.header.frame_id, self.ROBOT_FRAME, Time())
+                robot = tf.transform.translation
+            except Exception:
+                pass
+        if robot is not None:
+            start = path.poses[start_idx].pose.position
+            if math.hypot(start.x - robot.x, start.y - robot.y) > self.RESUME_START_TOLERANCE_M:
+                candidates = [i for i, p in enumerate(path.poses)
+                              if abs(p.pose.position.z - robot.z) <= self.LEVEL_Z_WINDOW_M]
+                if not candidates:
+                    candidates = range(len(path.poses))
+                nearest = min(candidates, key=lambda i: math.hypot(
+                    path.poses[i].pose.position.x - robot.x, path.poses[i].pose.position.y - robot.y))
+                # a short tail behind the robot so the controller finds it on the path
+                start_idx, tail = nearest, 0.0
+                while start_idx > 0 and tail < 0.5:
+                    tail += self.pose_distance(path.poses[start_idx - 1], path.poses[start_idx])
+                    start_idx -= 1
+                keep = sum(self.pose_distance(a, b) for a, b in zip(path.poses[start_idx:], path.poses[start_idx + 1:]))
         if start_idx == 0:
             return path
 
