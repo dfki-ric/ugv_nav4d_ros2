@@ -178,6 +178,13 @@ class FollowPathClient(Node):
             depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.status_pub = self.create_publisher(
             MissionStatus, '/ugv_nav4d_ros2/execution_status', latched_qos)
+        # The segment being driven (or held by a pause), full and untrimmed;
+        # an empty path once there is none. Latched, published on change
+        # only. The mission BT's local detour picks its rejoin pose on it.
+        self.current_segment_pub = self.create_publisher(
+            Path, '/follow_path_client/current_segment', latched_qos)
+        self.published_segment = None
+        self.segment_published = False
         self.route_valid_sub = self.create_subscription(
             Bool, '/ugv_nav4d_ros2/route_valid', self.route_valid_callback, 10)
 
@@ -248,6 +255,17 @@ class FollowPathClient(Node):
         msg.route_valid = self.route_valid
         msg.can_resume = self.paused if can_resume is None else can_resume
         self.status_pub.publish(msg)
+        self.publish_current_segment()
+
+    def publish_current_segment(self):
+        """Latched current segment (an empty Path when there is none), only
+        when it changed."""
+        segment = self.current_item[0] if self.current_item else None
+        if self.segment_published and segment is self.published_segment:
+            return
+        self.published_segment = segment
+        self.segment_published = True
+        self.current_segment_pub.publish(segment if segment is not None else Path())
 
     def pose_distance(self, pose1, pose2):
         dx = pose1.pose.position.x - pose2.pose.position.x
