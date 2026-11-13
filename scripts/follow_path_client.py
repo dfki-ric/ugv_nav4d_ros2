@@ -76,6 +76,10 @@ class FollowPathClient(Node):
     # ~0.4 m short of the waypoint.
     SEGMENT_EXTENSION_M = 2.0
     SEGMENT_SKIP_SLACK_M = 0.5
+    # Segments ending within this distance of their start (and longer than
+    # LOOP_MIN_LENGTH_M) are split in two, see split_if_loop()
+    LOOP_SPLIT_DISTANCE_M = 3.0
+    LOOP_MIN_LENGTH_M = 6.0
     # How much more remaining path the controller feedback may report than
     # the skip limit (it lags by up to one control cycle before a stop)
     SEGMENT_SKIP_FEEDBACK_SLACK_M = 3.0
@@ -384,12 +388,37 @@ class FollowPathClient(Node):
             self.publish_status(MissionStatus.COMPLETED, 'Mission completed')
             return
 
-        self.current_item = self.path_queue.pop(0)
+        self.current_item = self.split_if_loop(*self.path_queue.pop(0))
         self.current_segment += 1
         # Feedback from the previous segment must not leak into the resume
         # trimming of this one before the first feedback of this goal arrives.
         self.distance_remaining = 0.0
         self.send_current_path()
+
+    def split_if_loop(self, path, label):
+        """A segment that ends close to where it starts (e.g. a route back to
+        the start) is split at its point farthest from the start: the
+        controller's goal checker compares the robot only with the final
+        pose and would declare such a segment reached at once. The second
+        half is queued as the next segment (same label)."""
+        poses = path.poses
+        if len(poses) < 10:
+            return path, label
+        a, b = poses[0].pose.position, poses[-1].pose.position
+        length = sum(self.pose_distance(p, q) for p, q in zip(poses, poses[1:]))
+        if length < self.LOOP_MIN_LENGTH_M or math.hypot(a.x - b.x, a.y - b.y) > self.LOOP_SPLIT_DISTANCE_M:
+            return path, label
+        far = max(range(len(poses)), key=lambda i: math.hypot(poses[i].pose.position.x - a.x,
+                                                             poses[i].pose.position.y - a.y))
+        first, second = Path(), Path()
+        first.header = second.header = path.header
+        first.poses, second.poses = poses[:far + 1], poses[far:]
+        self.path_queue.insert(0, (second, label))
+        self.total_segments += 1
+        self.get_logger().info(
+            f'Segment "{label}" ends {math.hypot(a.x - b.x, a.y - b.y):.1f} m from its start: split at its '
+            f'farthest point (the goal checker would see it reached at once).')
+        return first, label
 
     def trimmed_current_path(self):
         """Return the current segment trimmed to the not-yet-driven remainder.
