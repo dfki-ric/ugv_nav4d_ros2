@@ -96,6 +96,18 @@ class FollowPathClient(Node):
     # Robot base frame for the pose lookups (deviation watchdog, cusp
     # advance, resume trimming); overridden by the robot_frame parameter
     ROBOT_FRAME = 'base_link'
+    # Controller watchdog: a FollowPath goal of a controller_server that
+    # crashed (or hangs) never gets a result, so without this the follower
+    # would report EXECUTING forever. controller_server sends feedback every
+    # control cycle; no goal response / feedback for this long [s, node clock]
+    # while a goal runs means the controller is lost: the route is kept as a
+    # resumable pause. Default of the controller_lost_timeout parameter
+    # (0 disables the watchdog).
+    CONTROLLER_LOST_TIMEOUT_S = 3.0
+    # A restarted follower holds no route, so a FollowPath goal still running
+    # on the controller would drive on unsupervised (nothing could pause it).
+    # This long after the start, all goals of the controller are cancelled.
+    ORPHAN_CANCEL_DELAY_S = 2.0
 
     def __init__(self):
         super().__init__('follow_path_client')
@@ -226,6 +238,12 @@ class FollowPathClient(Node):
         self.deviation_breaches = 0
         self.deviation_timer = self.create_timer(
             self.DEVIATION_CHECK_PERIOD_S, self.check_path_deviation)
+
+        self.controller_lost_timeout = float(self.declare_parameter(
+            'controller_lost_timeout', self.CONTROLLER_LOST_TIMEOUT_S).value)
+        self.last_controller_contact = None
+        self.controller_watchdog_timer = self.create_timer(0.5, self.check_controller_alive)
+        self.orphan_cancel_timer = self.create_timer(self.ORPHAN_CANCEL_DELAY_S, self.cancel_orphaned_goals)
 
         self.get_logger().info('LabeledPath FollowPathClient ready.')
         self.publish_status(MissionStatus.READY, 'Follower ready')
@@ -546,12 +564,70 @@ class FollowPathClient(Node):
             MissionStatus.EXECUTING,
             f'Executing segment {self.current_segment}/{self.total_segments}: {label}')
         self.goal_generation += 1
+        self.controller_contact()
         future = self._action_client.send_goal_async(
             goal_msg, feedback_callback=self.feedback_callback)
         future.add_done_callback(
             lambda f, gen=self.goal_generation: self.goal_response_callback(f, gen))
 
+    def controller_contact(self):
+        self.last_controller_contact = self.get_clock().now()
+
+    def check_controller_alive(self):
+        """Controller watchdog (see CONTROLLER_LOST_TIMEOUT_S): a running goal
+        without goal response / feedback for controller_lost_timeout is given
+        up and the route kept as a resumable pause."""
+        if (self.controller_lost_timeout <= 0.0 or not self.goal_in_progress
+                or self.last_controller_contact is None):
+            return
+        silent = (self.get_clock().now() - self.last_controller_contact).nanoseconds * 1e-9
+        if silent < self.controller_lost_timeout:
+            return
+        self.get_logger().error(
+            f'No FollowPath feedback for {silent:.1f} s: controller lost (crashed or hanging). '
+            'Giving up the goal; the route is kept as a pause.')
+        handle = self.current_goal_handle
+        # a late goal response / result of the lost goal is stale from now on
+        self.goal_generation += 1
+        self.current_goal_handle = None
+        self.goal_in_progress = False
+        self.goal_finished = True
+        self.current_speed = 0.0
+        self.last_controller_contact = None
+        if handle is not None:
+            handle.cancel_goal_async()       # in case the controller only hangs
+        reason = self.cancel_reason if self.cancel_in_progress else None
+        self.cancel_in_progress = False
+        if self.pending_labeled_path_msg is not None:
+            pending = self.pending_labeled_path_msg
+            self.pending_labeled_path_msg = None
+            self.replace_queue_and_send(pending)
+            return
+        if reason == 'abort' or self.current_item is None:
+            self.current_item = None
+            self.paused = False
+            self.publish_status(MissionStatus.ABORTED if reason == 'abort' else MissionStatus.FAILED,
+                                'Mission aborted by operator' if reason == 'abort'
+                                else 'Mission execution failed', 'controller stopped responding')
+            return
+        self.paused = True
+        self.publish_status(
+            MissionStatus.PAUSED,
+            f'Execution lost: controller stopped responding (no FollowPath feedback for '
+            f'{silent:.1f} s); press Resume to continue from the robot position',
+            'controller stopped responding', can_resume=True)
+
+    def cancel_orphaned_goals(self):
+        """Once after the start (see ORPHAN_CANCEL_DELAY_S): cancel FollowPath
+        goals this (restarted) follower does not track."""
+        self.orphan_cancel_timer.cancel()
+        if self.goal_in_progress or not self.cancel_all_client.service_is_ready():
+            return
+        self.get_logger().info('Start-up: cancelling any FollowPath goal left by a previous follower.')
+        self.cancel_all_client.call_async(CancelGoal.Request())
+
     def feedback_callback(self, feedback_msg):
+        self.controller_contact()
         feedback = feedback_msg.feedback
         self.distance_remaining = float(feedback.distance_to_goal)
         self.current_speed = float(feedback.speed)
@@ -1060,6 +1136,7 @@ class FollowPathClient(Node):
             return
 
         self.get_logger().info('FollowPath goal accepted.')
+        self.controller_contact()
         self.current_goal_handle = goal_handle
         result_future = goal_handle.get_result_async()
         result_future.add_done_callback(

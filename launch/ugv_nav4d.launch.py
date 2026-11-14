@@ -1,12 +1,23 @@
 from launch import LaunchDescription
 from launch_ros.actions import Node, SetParameter
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from ament_index_python.packages import get_package_share_directory
 from launch.actions import DeclareLaunchArgument, SetEnvironmentVariable
 
 import os
 
+# respawn:=true restarts a crashed node after this delay [s]. The planner
+# reloads its map (mls_file_path) and loses the current preview, waypoints and
+# keep-out zones; a route the follower is executing continues. A restarted
+# follow_path_client cancels FollowPath goals it no longer tracks and reports
+# READY (the mission tree replans).
+RESPAWN_DELAY = 2.0
+
+
 def generate_launch_description():
+
+    respawn = dict(respawn=PythonExpression(["'", LaunchConfiguration("respawn"), "' == 'true'"]),
+                   respawn_delay=RESPAWN_DELAY)
 
     default_param_file = os.path.join(
         get_package_share_directory('ugv_nav4d_ros2'),
@@ -64,6 +75,15 @@ def generate_launch_description():
         )
     )    
 
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            'respawn',
+            default_value='false',
+            choices=['true', 'false'],
+            description='restart crashed nodes (after 2 s)'
+        )
+    )
+
     # 1. Headless planner node
     declared_arguments.append(
         Node(
@@ -71,6 +91,7 @@ def generate_launch_description():
         executable="ugv_nav4d_ros2_node",
         name="ugv_nav4d_ros2",
         output="screen",
+        **respawn,
         remappings=[
                 ("/ugv_nav4d_ros2/pointcloud", LaunchConfiguration("pointcloud_topic")),
                 ("/ugv_nav4d_ros2/goal_pose", LaunchConfiguration("goal_topic")),
@@ -86,6 +107,7 @@ def generate_launch_description():
             executable="bag_recorder.py",
             name="nav_bag_recorder",
             output="screen",
+        **respawn,
             # extra_topics (robot cmd_vel/odometry) from the nav_bag_recorder section
             parameters=[LaunchConfiguration("main_param_file")],
         )
@@ -97,6 +119,7 @@ def generate_launch_description():
         executable="visualize_path.py",
         name="ugv_nav4d_path_visualization",
         output="screen",
+        **respawn,
         remappings=[],
         parameters=[],
         )
@@ -108,6 +131,7 @@ def generate_launch_description():
         executable="follow_path_client.py",
         name="ugv_nav4d_follow_path_client",
         output="screen",
+        **respawn,
         parameters=[LaunchConfiguration("main_param_file")],
         )
     )
@@ -118,6 +142,7 @@ def generate_launch_description():
         executable="field_operations.py",
         name="ugv_nav4d_field_operations",
         output="screen",
+        **respawn,
         parameters=[LaunchConfiguration("main_param_file")],
         )
     )
