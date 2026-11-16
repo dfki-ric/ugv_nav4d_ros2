@@ -1166,7 +1166,7 @@ void OperatorPanel::applyNavigationControllers(const QStringList& controllers)
     const bool usable = !navigation_controllers_.isEmpty() && !controller_manager_.isEmpty();
     nav_controllers_button_->setEnabled(usable);
     nav_controllers_button_->setToolTip(usable
-        ? QString("Activate %1 in one switch (also done automatically on Execute/Resume).")
+        ? QString("Activate %1 in one switch (also done automatically on Execute/Resume/Start mission (BT)).")
               .arg(navigation_controllers_.join(", "))
         : QString("No navigation controllers configured (operator_panel.navigation_controllers)."));
 }
@@ -2545,6 +2545,9 @@ void OperatorPanel::onStartBtMission()
             }, Qt::QueuedConnection);
         };
     bt_client_->async_send_goal(goal, options);
+    // As Execute / Resume: the navigation controllers must be active for the
+    // BT mission to move the rover (e.g. after a manual deactivation)
+    activateNavigationControllers("mission (BT) started");
 }
 
 void OperatorPanel::onAbortBtMission()

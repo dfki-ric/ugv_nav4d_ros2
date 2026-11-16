@@ -116,7 +116,8 @@ can be kept in the robot's planner config. The panel's controller group lists
 and switches the controllers of `<controller_manager>/list_controllers` and
 `<controller_manager>/switch_controller`; an empty `controller_manager`
 disables it, an empty `navigation_controllers` list disables the
-"Enable navigation set" button and the automatic activation on Execute/Resume.
+"Enable navigation set" button and the automatic activation on Execute/Resume
+and "Start mission (BT)".
 Keys of the same name in the panel's section of the `.rviz` file override the
 planner parameters (`navigation_controllers` is a comma-separated string there):
 
