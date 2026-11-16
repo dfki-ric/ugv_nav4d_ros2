@@ -295,6 +295,8 @@ private:
     QFrame* escalation_frame_{nullptr};
     QLabel* escalation_label_{nullptr};
     QPushButton* escalation_ack_button_{nullptr};
+    QPushButton* escalation_full_button_{nullptr};
+    QString escalation_full_text_;
     QWidget* bt_row_{nullptr};
     QPushButton* bt_start_button_{nullptr};
     QPushButton* bt_abort_button_{nullptr};

@@ -11,6 +11,9 @@
 #include <QFileInfo>
 #include <QComboBox>
 #include <QDateTime>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QTextBrowser>
 #include <QFrame>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -519,8 +522,25 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     escalation_ack_button_->setToolTip(
         "Hide this escalation. A new escalation shows the box again.\n"
         "The rover stays stopped until a mission is started again.");
-    escalation_layout->addWidget(escalation_label_);
-    escalation_layout->addWidget(escalation_ack_button_);
+    escalation_label_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    escalation_label_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    // the message can be long (details, everything tried, hint): its own
+    // scroll area with a guaranteed height, so the widgets below cannot
+    // squeeze it; "Show full message" opens it in a separate window
+    auto* escalation_scroll = new QScrollArea;
+    escalation_scroll->setWidgetResizable(true);
+    escalation_scroll->setFrameShape(QFrame::NoFrame);
+    escalation_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    escalation_scroll->setMinimumHeight(170);
+    escalation_scroll->setMaximumHeight(320);
+    escalation_scroll->setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }");
+    escalation_scroll->setWidget(escalation_label_);
+    escalation_full_button_ = new QPushButton("Show full message");
+    auto* escalation_buttons = new QHBoxLayout;
+    escalation_buttons->addWidget(escalation_full_button_);
+    escalation_buttons->addWidget(escalation_ack_button_);
+    escalation_layout->addWidget(escalation_scroll);
+    escalation_layout->addLayout(escalation_buttons);
     escalation_frame_->setLayout(escalation_layout);
     escalation_frame_->setVisible(false);
     bt_row_ = new QWidget;
@@ -679,6 +699,21 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     });
     connect(bt_start_button_, &QPushButton::clicked, this, &OperatorPanel::onStartBtMission);
     connect(bt_abort_button_, &QPushButton::clicked, this, &OperatorPanel::onAbortBtMission);
+    connect(escalation_full_button_, &QPushButton::clicked, this, [this]() {
+        auto* dialog = new QDialog(this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle("Mission escalation");
+        dialog->resize(700, 500);
+        auto* text = new QTextBrowser;
+        text->setHtml(escalation_full_text_);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+        connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::close);
+        auto* layout = new QVBoxLayout;
+        layout->addWidget(text);
+        layout->addWidget(buttons);
+        dialog->setLayout(layout);
+        dialog->show();
+    });
     connect(escalation_ack_button_, &QPushButton::clicked, this, [this]() {
         escalation_acknowledged_stamp_ = escalation_shown_stamp_;
         escalation_frame_->setVisible(false);
@@ -2382,6 +2417,13 @@ void OperatorPanel::showEscalation(const QByteArray& json)
         hint = escalationHint(problem);
     }
     const QString tried = obj.value("tried").toString();
+    escalation_full_text_ =
+        QString("<h3>ESCALATION: %1%2</h3><p><b>Details:</b> %3</p><p><b>Tried:</b> %4</p>"
+                "<p><b>Where:</b> %5</p><p><b>What to do:</b> %6</p><p><b>Raw message:</b><br><tt>%7</tt></p>")
+            .arg(problem.toHtmlEscaped(), when,
+                 obj.value("details").toString().toHtmlEscaped(),
+                 tried.isEmpty() ? QString("nothing (no automatic recovery)") : tried.toHtmlEscaped(),
+                 where, hint.toHtmlEscaped(), QString::fromUtf8(json).toHtmlEscaped());
     escalation_label_->setText(
         QString("<b style='font-size:16px'>ESCALATION: %1</b>%2<br>"
                 "<b>Details:</b> %3<br><b>Tried:</b> %4<br><b>Where:</b> %5<br>"
