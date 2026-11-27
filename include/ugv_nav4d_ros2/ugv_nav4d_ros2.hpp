@@ -413,6 +413,14 @@ private:
     double groom_wheel_z_baseline_{std::numeric_limits<double>::quiet_NaN()};
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr auto_plan_state_publisher;
     bool auto_plan_enabled_{false};
+    // The last queued waypoint is the goal of the current mission (set by
+    // plan_waypoint_queue, cleared by a goal on goal_pose). Replanning the
+    // current mission then plans through the queue with its tail as the goal.
+    bool queue_tail_is_goal_{false};
+    void planQueueTailAsGoal(bool record_mission);
+    void planWaypointQueueCallback(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
+                                   std::shared_ptr<std_srvs::srv::Trigger::Response> response);
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr plan_waypoint_queue_service;
     // Note about the last XY goal snap; appended to the planner status of the
     // plan it belongs to and cleared when that plan finishes.
     std::string goal_snap_note_;

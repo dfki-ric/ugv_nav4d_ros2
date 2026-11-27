@@ -416,6 +416,11 @@ void PathPlannerNode::setupSubscriptions()
             "/ugv_nav4d_ros2/save_mls_map", std::bind(&PathPlannerNode::saveMapCallback, this, std::placeholders::_1, std::placeholders::_2));
     inspect_traversability_service = this->create_service<ugv_nav4d_ros2::srv::InspectTraversability>(
             "/ugv_nav4d_ros2/inspect_traversability", std::bind(&PathPlannerNode::inspectTraversabilityCallback, this, std::placeholders::_1, std::placeholders::_2));
+    // Plan from the robot through the whole waypoint queue; its LAST entry is
+    // the goal. The queue is left as it is, so it always holds the complete
+    // (remaining) mission including its end.
+    plan_waypoint_queue_service = this->create_service<std_srvs::srv::Trigger>(
+            "/ugv_nav4d_ros2/plan_waypoint_queue", std::bind(&PathPlannerNode::planWaypointQueueCallback, this, std::placeholders::_1, std::placeholders::_2));
     replan_current_mission_service = this->create_service<std_srvs::srv::Trigger>(
             "/ugv_nav4d_ros2/replan_current_mission", std::bind(&PathPlannerNode::replanCurrentMissionCallback, this, std::placeholders::_1, std::placeholders::_2));
     recover_out_of_obstacle_service = this->create_service<std_srvs::srv::Trigger>(
@@ -869,6 +874,8 @@ void PathPlannerNode::processGoalRequest(const geometry_msgs::msg::PoseStamped::
     start_pose_rbs.position = Eigen::Vector3d(start_pose.pose.position.x, start_pose.pose.position.y, start_pose.pose.position.z);
     start_pose_rbs.orientation = Eigen::Quaterniond(start_pose.pose.orientation.w, start_pose.pose.orientation.x, start_pose.pose.orientation.y, start_pose.pose.orientation.z);
 
+    // a goal given separately: the queue holds intermediate waypoints only
+    queue_tail_is_goal_ = false;
     geometry_msgs::msg::Pose goal = msg->pose;
     goal_snap_note_ = snapToDrivableSurface(goal, "Goal");
     goal_pose_rbs.position = Eigen::Vector3d(goal.position.x, goal.position.y, goal.position.z);
@@ -929,6 +936,65 @@ void PathPlannerNode::autoPlanIfEnabled(){
         planThroughWaypoints();
     }
     waypoint_queue.push_back(goal_waypoint);
+}
+
+void PathPlannerNode::planQueueTailAsGoal(bool record_mission){
+    // Move the tail into the goal slot for the duration of the plan, then
+    // restore it (as autoPlanIfEnabled): numbering, markers, pause-at-waypoints
+    // and the operator keep seeing the full queue.
+    const geometry_msgs::msg::Pose goal_waypoint = waypoint_queue.back();
+    waypoint_queue.pop_back();
+    goal_pose_rbs.position = Eigen::Vector3d(goal_waypoint.position.x,
+                                             goal_waypoint.position.y,
+                                             goal_waypoint.position.z);
+    goal_pose_rbs.orientation = Eigen::Quaterniond(goal_waypoint.orientation.w,
+                                                   goal_waypoint.orientation.x,
+                                                   goal_waypoint.orientation.y,
+                                                   goal_waypoint.orientation.z);
+    if (waypoint_queue.empty()){
+        plan(record_mission);
+    } else {
+        planThroughWaypoints(record_mission);
+    }
+    waypoint_queue.push_back(goal_waypoint);
+}
+
+void PathPlannerNode::planWaypointQueueCallback(
+        const std::shared_ptr<std_srvs::srv::Trigger::Request> /*request*/,
+        std::shared_ptr<std_srvs::srv::Trigger::Response> response){
+    std::lock_guard<std::recursive_mutex> lock(planner_mutex);
+    if (!is_configured){
+        configurePlanner();
+    }
+    // Same wording as a rejected goal on goal_pose, so clients that watch the
+    // status text treat both alike.
+    const auto reject = [this, &response](const std::string& why){
+        response->success = false;
+        response->message = "Goal rejected: " + why;
+        RCLCPP_WARN_STREAM(this->get_logger(), response->message << ".");
+        publishStatus(response->message);
+    };
+    if (waypoint_queue.empty()){
+        return reject("the waypoint queue is empty");
+    }
+    if (!got_map){
+        return reject("no map available yet");
+    }
+    if (is_planning){
+        return reject("planner is busy");
+    }
+    if (!get_parameter("read_pose_from_topic").as_bool() && !updatePoseFromTF()){
+        return reject("TF lookup of the robot pose failed");
+    }
+    start_pose_rbs.position = Eigen::Vector3d(start_pose.pose.position.x, start_pose.pose.position.y, start_pose.pose.position.z);
+    start_pose_rbs.orientation = Eigen::Quaterniond(start_pose.pose.orientation.w, start_pose.pose.orientation.x, start_pose.pose.orientation.y, start_pose.pose.orientation.z);
+    queue_tail_is_goal_ = true;
+    goal_snap_note_.clear();      // the tail was snapped, and reported, when it was queued
+    planQueueTailAsGoal(true);
+    response->success = latest_planning_result == ugv_nav4d::Planner::FOUND_SOLUTION;
+    response->message = response->success
+        ? "Planned through the waypoint queue; its last waypoint is the goal."
+        : std::string("Planning failed: ") + planningResultToString(latest_planning_result);
 }
 
 void PathPlannerNode::autoPlanQueueChanged(){
@@ -1605,7 +1671,8 @@ void PathPlannerNode::replanCurrentMissionCallback(
     start_pose_rbs.orientation = Eigen::Quaterniond(
         start_pose.pose.orientation.w, start_pose.pose.orientation.x,
         start_pose.pose.orientation.y, start_pose.pose.orientation.z);
-    if (waypoint_queue.empty()) plan(false);
+    if (queue_tail_is_goal_ && !waypoint_queue.empty()) planQueueTailAsGoal(false);
+    else if (waypoint_queue.empty()) plan(false);
     else planThroughWaypoints(false);
     response->success = latest_planning_result == ugv_nav4d::Planner::FOUND_SOLUTION;
     response->message = response->success
