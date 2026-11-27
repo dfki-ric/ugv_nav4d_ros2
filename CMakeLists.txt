@@ -36,7 +36,13 @@ find_package(pcl_conversions REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rviz_common REQUIRED)
 find_package(rviz_rendering REQUIRED)
-find_package(Qt5 REQUIRED COMPONENTS Widgets)
+# use the Qt version rviz_common was built with (Qt 6 from lyrical on, Qt 5 before)
+if(TARGET Qt6::Widgets)
+  set(QT_WIDGETS Qt6::Widgets)
+else()
+  find_package(Qt5 REQUIRED COMPONENTS Widgets)
+  set(QT_WIDGETS Qt5::Widgets)
+endif()
 find_package(Eigen3 REQUIRED)
 find_package(Boost REQUIRED COMPONENTS serialization)
 find_package(OpenMP)
@@ -140,7 +146,7 @@ target_link_libraries(${PROJECT_NAME}_rviz_plugins PRIVATE
   ${std_srvs_TARGETS}
   ${geometry_msgs_TARGETS}
   ${controller_manager_msgs_TARGETS}
-  Qt5::Widgets
+  ${QT_WIDGETS}
   Eigen3::Eigen
   PkgConfig::ugv_nav4d
 )
