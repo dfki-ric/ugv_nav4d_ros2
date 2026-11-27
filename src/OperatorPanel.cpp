@@ -2448,6 +2448,8 @@ void OperatorPanel::applyBtMission(bool enabled, const QString& action_name)
     }
     bt_goal_handle_.reset();
     bt_goal_active_ = false;
+    bt_server_goal_active_ = false;
+    bt_server_status_sub_.reset();
     bt_client_.reset();
     if (enabled)
     {
@@ -2455,6 +2457,43 @@ void OperatorPanel::applyBtMission(bool enabled, const QString& action_name)
         {
             bt_client_ = rclcpp_action::create_client<NavigateThroughPoses>(
                 node_, bt_action_name_.toStdString());
+            // The server's own view of its goals: a second mission must not
+            // be sent on top of a running one, whoever started it.
+            auto guard = QPointer<OperatorPanel>(this);
+            bt_server_status_sub_ = node_->create_subscription<action_msgs::msg::GoalStatusArray>(
+                bt_action_name_.toStdString() + "/_action/status",
+                rclcpp::QoS(1).transient_local().reliable(),
+                [this, guard](const action_msgs::msg::GoalStatusArray::SharedPtr msg)
+                {
+                    if (!guard)
+                    {
+                        return;
+                    }
+                    bool active = false;
+                    for (const auto& status : msg->status_list)
+                    {
+                        active = active
+                            || status.status == action_msgs::msg::GoalStatus::STATUS_ACCEPTED
+                            || status.status == action_msgs::msg::GoalStatus::STATUS_EXECUTING
+                            || status.status == action_msgs::msg::GoalStatus::STATUS_CANCELING;
+                    }
+                    QMetaObject::invokeMethod(this, [this, active]() {
+                        if (active == bt_server_goal_active_)
+                        {
+                            return;
+                        }
+                        bt_server_goal_active_ = active;
+                        // a mission this panel did not start: say so (its own
+                        // missions report through the goal callbacks)
+                        if (!bt_goal_active_)
+                        {
+                            bt_status_label_->setText(active
+                                ? "Mission (BT): a mission started elsewhere is running"
+                                : "Mission (BT): idle");
+                        }
+                        updateBtButtons();
+                    }, Qt::QueuedConnection);
+                });
         }
         catch (const std::exception& e)
         {
@@ -2472,10 +2511,12 @@ void OperatorPanel::updateBtButtons()
         return;
     }
     const bool readiness_ok = readiness_topic_.isEmpty() || robot_ready_;
-    const bool start_ok = bt_client_ && !bt_goal_active_ && waypoint_count_ > 0 && readiness_ok;
+    const bool start_ok = bt_client_ && !bt_goal_active_ && !bt_server_goal_active_
+        && waypoint_count_ > 0 && readiness_ok;
     bt_start_button_->setEnabled(start_ok);
     bt_start_button_->setToolTip(
         bt_goal_active_ ? "A mission started from this panel is running; abort it first."
+        : bt_server_goal_active_ ? "A mission started elsewhere is running; abort it first."
         : waypoint_count_ == 0 ? "Queue waypoints first (Waypoint 3D tool, Load mission or goal import)."
         : !readiness_ok ? "Robot is NOT READY (see the readiness list)."
         : QString("Send the %1 queued waypoint(s) as one mission to %2 (the last waypoint is the goal).")

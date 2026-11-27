@@ -13,6 +13,7 @@
 #include <controller_manager_msgs/srv/switch_controller.hpp>
 #include <nav2_msgs/action/navigate_through_poses.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
+#include <action_msgs/msg/goal_status_array.hpp>
 
 #include "ugv_nav4d_ros2/srv/edit_waypoint.hpp"
 #include "ugv_nav4d_ros2/srv/set_fill_plane.hpp"
@@ -313,6 +314,11 @@ private:
     double escalation_shown_stamp_{-1.0};
     geometry_msgs::msg::PoseArray waypoint_queue_;
     bool bt_goal_active_{false};
+    // Any goal accepted, executing or canceling on the mission server, also
+    // one sent from elsewhere (CLI, goal import, another RViz). From the
+    // action's status topic.
+    bool bt_server_goal_active_{false};
+    rclcpp::Subscription<action_msgs::msg::GoalStatusArray>::SharedPtr bt_server_status_sub_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_readiness_sub_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr escalation_sub_;
     rclcpp_action::Client<NavigateThroughPoses>::SharedPtr bt_client_;
