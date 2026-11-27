@@ -19,8 +19,6 @@ jobs:
     continue-on-error: ${{ matrix.ros_distro == 'lyrical' || matrix.ros_distro == 'rolling' }}
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      # CMake 4 rejects cmake_minimum_required < 3.5, which some Rock dependencies still use
-      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
     steps:
       - name: Checkout

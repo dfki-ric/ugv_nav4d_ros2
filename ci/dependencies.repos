@@ -34,29 +34,32 @@ repositories:
     type: git
     url: https://github.com/rock-gui/gui-vizkit3d_debug_drawings.git
     version: master
+  # branch of https://github.com/envire/slam-maps/pull/56 until it is merged
   slam/maps:
     type: git
     url: https://github.com/envire/slam-maps.git
-    version: master
+    version: fix/cxx_standard
   planning/sbpl:
     type: git
     url: https://github.com/sbpl/sbpl.git
     version: master
-  # fork: changes not merged into rock-planning/planning-sbpl_spline_primitives
+  # fork: upstream master still requires Qt4
+  # (https://github.com/rock-planning/planning-sbpl_spline_primitives/pull/11)
   planning/sbpl_spline_primitives:
     type: git
     url: https://github.com/pierrewillenbrockdfki/planning-sbpl_spline_primitives.git
     version: feature/qt4-qt5
-  # fork: changes not merged into rock-control/control-trajectory_follower
   control/trajectory_follower:
     type: git
-    url: https://github.com/pierrewillenbrockdfki/control-trajectory_follower.git
-    version: limit_speed_at_end_of_traj-qt4-qt5
+    url: https://github.com/rock-control/control-trajectory_follower.git
+    version: master
+  # branch of https://github.com/dfki-ric/traversability_generator3d/pull/21 until it is merged
   planning/traversability_generator3d:
     type: git
     url: https://github.com/dfki-ric/traversability_generator3d.git
-    version: main
+    version: fix/cgal_dependencies
+  # branch of https://github.com/dfki-ric/ugv_nav4d/pull/40 until it is merged
   planning/ugv_nav4d:
     type: git
     url: https://github.com/dfki-ric/ugv_nav4d.git
-    version: main
+    version: fix/ubuntu26

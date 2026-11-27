@@ -2,6 +2,8 @@
 # workspace root (paths are relative to this file). These Rock packages have no package.xml:
 # set their names, their build type (ros.cmake also adds them to PKG_CONFIG_PATH, which
 # their CMake code needs to find each other) and their dependencies (from manifest.xml).
+# Packages with cmake_minimum_required < 3.5 get -DCMAKE_POLICY_VERSION_MINIMUM=3.5, as CMake 4
+# rejects them otherwise.
 paths:
   src/base/cmake:
     name: base-cmake
@@ -10,6 +12,7 @@ paths:
     name: base-logging
     type: ros.cmake
     dependencies: [base-cmake]
+    cmake-args: [-DCMAKE_POLICY_VERSION_MINIMUM=3.5]
   src/external/sisl:
     name: external-sisl
     type: ros.cmake
@@ -22,14 +25,17 @@ paths:
     name: base-numeric
     type: ros.cmake
     dependencies: [base-cmake, base-types, base-logging]
+    cmake-args: [-DCMAKE_POLICY_VERSION_MINIMUM=3.5]
   src/base/boost_serialization:
     name: base-boost_serialization
     type: ros.cmake
     dependencies: [base-cmake, base-types, base-numeric]
+    cmake-args: [-DCMAKE_POLICY_VERSION_MINIMUM=3.5]
   src/gui/osgviz:
     name: gui-osgviz
     type: ros.cmake
     dependencies: [base-cmake]
+    cmake-args: [-DCMAKE_POLICY_VERSION_MINIMUM=3.5]
   src/gui/vizkit3d_debug_drawings:
     name: gui-vizkit3d_debug_drawings
     type: ros.cmake
@@ -43,15 +49,17 @@ paths:
   src/planning/sbpl:
     name: planning-sbpl
     type: ros.cmake
+    cmake-args: [-DCMAKE_POLICY_VERSION_MINIMUM=3.5]
   src/planning/sbpl_spline_primitives:
     name: planning-sbpl_spline_primitives
     type: ros.cmake
     dependencies: [base-cmake, base-types]
-    cmake-args: [-DROCK_TEST_ENABLED=OFF]
+    cmake-args: [-DROCK_TEST_ENABLED=OFF, -DCMAKE_POLICY_VERSION_MINIMUM=3.5, -DROCK_VIZ_ENABLED=OFF]
   src/control/trajectory_follower:
     name: control-trajectory_follower
     type: ros.cmake
     dependencies: [base-cmake, base-types, external-sisl, gui-osgviz]
+    cmake-args: [-DCMAKE_POLICY_VERSION_MINIMUM=3.5]
   src/planning/traversability_generator3d:
     name: planning-traversability_generator3d
     type: ros.cmake
