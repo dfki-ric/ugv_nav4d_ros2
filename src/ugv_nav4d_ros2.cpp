@@ -393,6 +393,11 @@ void PathPlannerNode::setupSubscriptions()
         "/ugv_nav4d_ros2/waypoint_poses", rclcpp::QoS(1).transient_local());
     waypoint_marker_publisher = this->create_publisher<visualization_msgs::msg::MarkerArray>(
             "/ugv_nav4d_ros2/waypoint_markers", rclcpp::QoS(1).transient_local());
+    // How many waypoints at the front of the queue are done (see waypoints_done_).
+    waypoints_done_publisher = this->create_publisher<std_msgs::msg::UInt32>(
+            "/ugv_nav4d_ros2/waypoints_done", rclcpp::QoS(1).transient_local());
+    sub_set_waypoints_done = create_subscription<std_msgs::msg::UInt32>("/ugv_nav4d_ros2/set_waypoints_done", 10,
+            bind(&PathPlannerNode::setWaypointsDoneCallback, this, std::placeholders::_1));
 
     // Operator feedback: latest planner status as a plain string (transient_local so a
     // late-joining RViz panel immediately sees the current state).
@@ -942,6 +947,11 @@ void PathPlannerNode::planQueueTailAsGoal(bool record_mission){
     // Move the tail into the goal slot for the duration of the plan, then
     // restore it (as autoPlanIfEnabled): numbering, markers, pause-at-waypoints
     // and the operator keep seeing the full queue.
+    // Waypoints marked done are left out the same way. Callers make sure at
+    // least one waypoint is not done.
+    const std::vector<geometry_msgs::msg::Pose> full_queue = waypoint_queue;
+    const size_t done = std::min(waypoints_done_, waypoint_queue.size() - 1);
+    waypoint_queue.erase(waypoint_queue.begin(), waypoint_queue.begin() + done);
     const geometry_msgs::msg::Pose goal_waypoint = waypoint_queue.back();
     waypoint_queue.pop_back();
     goal_pose_rbs.position = Eigen::Vector3d(goal_waypoint.position.x,
@@ -956,7 +966,21 @@ void PathPlannerNode::planQueueTailAsGoal(bool record_mission){
     } else {
         planThroughWaypoints(record_mission);
     }
-    waypoint_queue.push_back(goal_waypoint);
+    waypoint_queue = full_queue;
+}
+
+void PathPlannerNode::setWaypointsDoneCallback(const std_msgs::msg::UInt32::SharedPtr msg){
+    std::lock_guard<std::recursive_mutex> lock(planner_mutex);
+    const size_t done = std::min<size_t>(msg->data, waypoint_queue.size());
+    if (done != waypoints_done_){
+        RCLCPP_INFO_STREAM(this->get_logger(), done << " of " << waypoint_queue.size()
+                           << " waypoint(s) marked done");
+    }
+    waypoints_done_ = done;
+    // Always answered (the sender waits for the echo). The queue itself did
+    // not change, so waypoint_poses is not republished: the follower would
+    // take that for an edited queue and forget where it already paused.
+    publishWaypointMarkers(false);
 }
 
 void PathPlannerNode::planWaypointQueueCallback(
@@ -976,6 +1000,9 @@ void PathPlannerNode::planWaypointQueueCallback(
     };
     if (waypoint_queue.empty()){
         return reject("the waypoint queue is empty");
+    }
+    if (waypoints_done_ >= waypoint_queue.size()){
+        return reject("all waypoints of the queue are marked done");
     }
     if (!got_map){
         return reject("no map available yet");
@@ -1160,6 +1187,7 @@ void PathPlannerNode::clearWaypointsCallback(const std::shared_ptr<std_srvs::srv
     std::lock_guard<std::recursive_mutex> lock(planner_mutex);
     const size_t count = waypoint_queue.size();
     waypoint_queue.clear();
+    waypoints_done_ = 0;
     publishWaypointMarkers();
     response->success = true;
     response->message = "Cleared " + std::to_string(count) + " waypoint(s).";
@@ -1194,6 +1222,7 @@ void PathPlannerNode::reverseWaypointsCallback(const std::shared_ptr<std_srvs::s
         return;
     }
     std::reverse(waypoint_queue.begin(), waypoint_queue.end());
+    waypoints_done_ = 0;      // the other way round, nothing is done yet
     // Flip each heading half a turn: traversing the route the other way means
     // the robot passes every waypoint facing the opposite direction.
     const Eigen::Quaterniond half_turn(Eigen::AngleAxisd(M_PI, Eigen::Vector3d::UnitZ()));
@@ -1253,12 +1282,14 @@ void PathPlannerNode::editWaypointCallback(const std::shared_ptr<ugv_nav4d_ros2:
             return;
         }
         waypoint_queue.erase(waypoint_queue.begin(), waypoint_queue.begin() + i);
+        waypoints_done_ = waypoints_done_ > i ? waypoints_done_ - i : 0;
         response->message = "Removed " + std::to_string(removed) + " waypoint(s) before "
                             + std::to_string(request->index) + "; "
                             + std::to_string(waypoint_queue.size())
                             + " remaining (renumbered).";
     } else if (request->remove){
         waypoint_queue.erase(waypoint_queue.begin() + i);
+        if (i < waypoints_done_) --waypoints_done_;
         response->message = "Deleted waypoint " + std::to_string(request->index) + "; "
                             + std::to_string(waypoint_queue.size()) + " remaining (renumbered).";
     } else {
@@ -1272,14 +1303,21 @@ void PathPlannerNode::editWaypointCallback(const std::shared_ptr<ugv_nav4d_ros2:
     autoPlanQueueChanged();
 }
 
-void PathPlannerNode::publishWaypointMarkers(){
+void PathPlannerNode::publishWaypointMarkers(bool queue_changed){
     // Latched queue snapshot for the follower (pause-at-waypoints) and the
     // operator panel (toggle enable state). Markers below are display-only.
-    geometry_msgs::msg::PoseArray queue_msg;
-    queue_msg.header.frame_id = get_parameter("world_frame").as_string();
-    queue_msg.header.stamp = this->get_clock()->now();
-    queue_msg.poses.assign(waypoint_queue.begin(), waypoint_queue.end());
-    waypoint_poses_publisher->publish(queue_msg);
+    if (queue_changed){
+        geometry_msgs::msg::PoseArray queue_msg;
+        queue_msg.header.frame_id = get_parameter("world_frame").as_string();
+        queue_msg.header.stamp = this->get_clock()->now();
+        queue_msg.poses.assign(waypoint_queue.begin(), waypoint_queue.end());
+        waypoint_poses_publisher->publish(queue_msg);
+    }
+    // after the queue, so a reader of both sees the count for this queue
+    waypoints_done_ = std::min(waypoints_done_, waypoint_queue.size());
+    std_msgs::msg::UInt32 done_msg;
+    done_msg.data = static_cast<uint32_t>(waypoints_done_);
+    waypoints_done_publisher->publish(done_msg);
 
     visualization_msgs::msg::MarkerArray marker_array;
 
@@ -1306,10 +1344,12 @@ void PathPlannerNode::publishWaypointMarkers(){
         arrow.scale.x = 1.0;
         arrow.scale.y = 0.15;
         arrow.scale.z = 0.15;
-        arrow.color.r = 0.0;
-        arrow.color.g = 0.8;
-        arrow.color.b = 1.0;
-        arrow.color.a = 1.0;
+        // done waypoints: grey and half transparent
+        const bool done = i < waypoints_done_;
+        arrow.color.r = done ? 0.5 : 0.0;
+        arrow.color.g = done ? 0.5 : 0.8;
+        arrow.color.b = done ? 0.5 : 1.0;
+        arrow.color.a = done ? 0.5 : 1.0;
         marker_array.markers.push_back(arrow);
 
         visualization_msgs::msg::Marker text;
@@ -1324,11 +1364,11 @@ void PathPlannerNode::publishWaypointMarkers(){
         // labels stay readable over terrain relief and marker clutter.
         text.pose.position.z += 2.5 - dist_to_ground;
         text.scale.z = 1.0;
-        text.color.r = 1.0;
-        text.color.g = 1.0;
-        text.color.b = 1.0;
+        text.color.r = done ? 0.6 : 1.0;
+        text.color.g = done ? 0.6 : 1.0;
+        text.color.b = done ? 0.6 : 1.0;
         text.color.a = 1.0;
-        text.text = std::to_string(i + 1);
+        text.text = std::to_string(i + 1) + (done ? " done" : "");
         marker_array.markers.push_back(text);
     }
 
@@ -1671,7 +1711,7 @@ void PathPlannerNode::replanCurrentMissionCallback(
     start_pose_rbs.orientation = Eigen::Quaterniond(
         start_pose.pose.orientation.w, start_pose.pose.orientation.x,
         start_pose.pose.orientation.y, start_pose.pose.orientation.z);
-    if (queue_tail_is_goal_ && !waypoint_queue.empty()) planQueueTailAsGoal(false);
+    if (queue_tail_is_goal_ && waypoints_done_ < waypoint_queue.size()) planQueueTailAsGoal(false);
     else if (waypoint_queue.empty()) plan(false);
     else planThroughWaypoints(false);
     response->success = latest_planning_result == ugv_nav4d::Planner::FOUND_SOLUTION;
@@ -1918,6 +1958,7 @@ void PathPlannerNode::loadMissionCallback(
         loaded_zones.push_back(zone);
     }
     waypoint_queue = std::move(loaded_waypoints);
+    waypoints_done_ = 0;
     const bool planning_graph_changed =
         std::any_of(forbidden_zones.begin(), forbidden_zones.end(), zoneAffectsPlanning) ||
         std::any_of(loaded_zones.begin(), loaded_zones.end(), zoneAffectsPlanning);

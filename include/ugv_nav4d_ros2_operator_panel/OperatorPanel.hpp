@@ -4,6 +4,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/u_int32.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <geometry_msgs/msg/pose_array.hpp>
@@ -92,6 +93,7 @@ private Q_SLOTS:
     void onSaveMission();
     void onLoadMission();
     void onStartBtMission();
+    void onContinueBtMission();
     void onAbortBtMission();
 
 private:
@@ -126,6 +128,8 @@ private:
     void showEscalation(const QByteArray& json);
     void checkRobotReadinessAge();
     void updateBtButtons();
+    // Sends the queued waypoints from number `first` (0-based) on as one mission.
+    void sendBtMission(int first);
     void waitForRecoveryStop(int attempts_remaining);
     void requestNativeRecovery();
     void finishRecovery(const QString& status);
@@ -300,7 +304,9 @@ private:
     QString escalation_full_text_;
     QWidget* bt_row_{nullptr};
     QPushButton* bt_start_button_{nullptr};
+    QPushButton* bt_continue_button_{nullptr};
     QPushButton* bt_abort_button_{nullptr};
+    QLabel* bt_progress_label_{nullptr};
     QLabel* bt_status_label_{nullptr};
     QTimer* robot_readiness_timer_{nullptr};
     QString readiness_topic_;
@@ -314,6 +320,11 @@ private:
     double escalation_shown_stamp_{-1.0};
     geometry_msgs::msg::PoseArray waypoint_queue_;
     bool bt_goal_active_{false};
+    // Waypoints at the front of the queue that the mission has passed
+    // (planner topic waypoints_done): Start / Restart sends the whole queue,
+    // Continue the waypoints after them.
+    int waypoints_done_{0};
+    rclcpp::Subscription<std_msgs::msg::UInt32>::SharedPtr waypoints_done_sub_;
     // Any goal accepted, executing or canceling on the mission server, also
     // one sent from elsewhere (CLI, goal import, another RViz). From the
     // action's status topic.

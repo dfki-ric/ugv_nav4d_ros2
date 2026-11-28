@@ -24,6 +24,7 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/u_int32.hpp>
 #include <std_msgs/msg/float32.hpp>
 
 #include "ugv_nav4d_ros2/msg/mls_map.hpp"
@@ -145,7 +146,8 @@ private:
                                   std::shared_ptr<std_srvs::srv::Trigger::Response> response);
     void removeLastWaypointCallback(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
                                     std::shared_ptr<std_srvs::srv::Trigger::Response> response);
-    void publishWaypointMarkers();
+    // queue_changed false: only the done count and the markers changed
+    void publishWaypointMarkers(bool queue_changed = true);
     void editWaypointCallback(const std::shared_ptr<ugv_nav4d_ros2::srv::EditWaypoint::Request> request,
                               std::shared_ptr<ugv_nav4d_ros2::srv::EditWaypoint::Response> response);
     void planThroughWaypoints(bool record_mission = true);
@@ -442,6 +444,16 @@ private:
     rclcpp::Service<ugv_nav4d_ros2::srv::EditWaypoint>::SharedPtr edit_waypoint_service;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr waypoint_marker_publisher;
     std::vector<geometry_msgs::msg::Pose> waypoint_queue;
+    // The first `waypoints_done_` entries of the queue are behind the robot:
+    // the mission software marks them (set_waypoints_done) instead of taking
+    // them out of the queue, so the queue stays the complete mission and a
+    // mission can be continued or restarted from it. plan_waypoint_queue and
+    // the replan of such a mission skip them; planning to a clicked goal does
+    // not.
+    size_t waypoints_done_{0};
+    rclcpp::Publisher<std_msgs::msg::UInt32>::SharedPtr waypoints_done_publisher;
+    rclcpp::Subscription<std_msgs::msg::UInt32>::SharedPtr sub_set_waypoints_done;
+    void setWaypointsDoneCallback(const std_msgs::msg::UInt32::SharedPtr msg);
 
     //operator feedback
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_publisher;

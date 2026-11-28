@@ -552,6 +552,11 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     bt_start_button_->setStyleSheet(
         "QPushButton { font-weight: bold; font-size: 15px; background-color: #2e7d32; color: white; }"
         "QPushButton:disabled { background-color: #4a4a4a; color: #9e9e9e; }");
+    bt_continue_button_ = new QPushButton("Continue mission (BT)");
+    bt_continue_button_->setMinimumHeight(44);
+    bt_continue_button_->setStyleSheet(
+        "QPushButton { font-weight: bold; font-size: 15px; background-color: #1565c0; color: white; }"
+        "QPushButton:disabled { background-color: #4a4a4a; color: #9e9e9e; }");
     bt_abort_button_ = new QPushButton("Abort mission (BT)");
     bt_abort_button_->setMinimumHeight(44);
     bt_abort_button_->setStyleSheet(
@@ -560,9 +565,12 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     bt_abort_button_->setToolTip("Cancel the running mission: the mission tree halts and the rover stops.");
     bt_status_label_ = new QLabel("Mission (BT): idle");
     bt_status_label_->setWordWrap(true);
+    bt_progress_label_ = new QLabel("Waypoints: none queued");
     bt_layout->addWidget(bt_start_button_, 0, 0);
-    bt_layout->addWidget(bt_abort_button_, 0, 1);
-    bt_layout->addWidget(bt_status_label_, 1, 0, 1, 2);
+    bt_layout->addWidget(bt_continue_button_, 0, 1);
+    bt_layout->addWidget(bt_abort_button_, 1, 0, 1, 2);
+    bt_layout->addWidget(bt_progress_label_, 2, 0, 1, 2);
+    bt_layout->addWidget(bt_status_label_, 3, 0, 1, 2);
     bt_row_->setLayout(bt_layout);
     bt_row_->setVisible(false);
     pause_resume_row->addWidget(robot_ready_label_);
@@ -698,6 +706,7 @@ OperatorPanel::OperatorPanel(QWidget* parent)
         callTrigger(update_footprint_client_, "Update footprint");
     });
     connect(bt_start_button_, &QPushButton::clicked, this, &OperatorPanel::onStartBtMission);
+    connect(bt_continue_button_, &QPushButton::clicked, this, &OperatorPanel::onContinueBtMission);
     connect(bt_abort_button_, &QPushButton::clicked, this, &OperatorPanel::onAbortBtMission);
     connect(escalation_full_button_, &QPushButton::clicked, this, [this]() {
         auto* dialog = new QDialog(this);
@@ -898,6 +907,16 @@ void OperatorPanel::onInitialize()
                 // actions are meaningful at all.
                 waypoint_count_ = count;
                 updateExecuteEnabled();
+                updateBtButtons();
+            }, Qt::QueuedConnection);
+        });
+    waypoints_done_sub_ = node_->create_subscription<std_msgs::msg::UInt32>(
+        "/ugv_nav4d_ros2/waypoints_done", rclcpp::QoS(1).transient_local(),
+        [this](const std_msgs::msg::UInt32::SharedPtr msg)
+        {
+            const int done = static_cast<int>(msg->data);
+            QMetaObject::invokeMethod(this, [this, done]() {
+                waypoints_done_ = done;
                 updateBtButtons();
             }, Qt::QueuedConnection);
         });
@@ -2513,20 +2532,49 @@ void OperatorPanel::updateBtButtons()
     const bool readiness_ok = readiness_topic_.isEmpty() || robot_ready_;
     const bool start_ok = bt_client_ && !bt_goal_active_ && !bt_server_goal_active_
         && waypoint_count_ > 0 && readiness_ok;
-    bt_start_button_->setEnabled(start_ok);
-    bt_start_button_->setToolTip(
+    // the two can arrive in either order after a queue edit
+    const int done = std::min(waypoints_done_, waypoint_count_);
+    const int left = waypoint_count_ - done;
+    const QString blocked =
         bt_goal_active_ ? "A mission started from this panel is running; abort it first."
         : bt_server_goal_active_ ? "A mission started elsewhere is running; abort it first."
         : waypoint_count_ == 0 ? "Queue waypoints first (Waypoint 3D tool, Load mission or goal import)."
         : !readiness_ok ? "Robot is NOT READY (see the readiness list)."
-        : QString("Send the %1 queued waypoint(s) as one mission to %2 (the last waypoint is the goal).")
+        : QString();
+    bt_start_button_->setText(done > 0 ? "Restart mission (BT)" : "Start mission (BT)");
+    bt_start_button_->setEnabled(start_ok);
+    bt_start_button_->setToolTip(!blocked.isEmpty() ? blocked
+        : QString("Send all %1 queued waypoint(s) as one mission to %2, from waypoint 1 "
+                  "(the last waypoint is the goal).")
               .arg(waypoint_count_).arg(bt_action_name_));
+    bt_continue_button_->setEnabled(start_ok && done > 0 && left > 0);
+    bt_continue_button_->setToolTip(!blocked.isEmpty() ? blocked
+        : done == 0 ? "No waypoint is done yet; use Start."
+        : left == 0 ? "All waypoints are done; Restart drives the mission again from waypoint 1."
+        : QString("Carry on with waypoint %1: send the %2 waypoint(s) that are not done.")
+              .arg(done + 1).arg(left));
+    bt_progress_label_->setText(
+        waypoint_count_ == 0 ? QString("Waypoints: none queued")
+        : done == 0 ? QString("Waypoints: %1 queued, none done").arg(waypoint_count_)
+        : left == 0 ? QString("Waypoints: all %1 done").arg(waypoint_count_)
+        : QString("Waypoints: %1 of %2 done, next is %3")
+              .arg(done).arg(waypoint_count_).arg(done + 1));
     bt_abort_button_->setEnabled(static_cast<bool>(bt_client_));
 }
 
 void OperatorPanel::onStartBtMission()
 {
-    if (!bt_client_ || waypoint_queue_.poses.empty())
+    sendBtMission(0);
+}
+
+void OperatorPanel::onContinueBtMission()
+{
+    sendBtMission(waypoints_done_);
+}
+
+void OperatorPanel::sendBtMission(int first)
+{
+    if (!bt_client_ || first < 0 || first >= static_cast<int>(waypoint_queue_.poses.size()))
     {
         return;
     }
@@ -2538,11 +2586,13 @@ void OperatorPanel::onStartBtMission()
     }
     NavigateThroughPoses::Goal goal;
     const std::string frame = waypoint_queue_.header.frame_id.empty() ? "map" : waypoint_queue_.header.frame_id;
-    for (const auto& pose : waypoint_queue_.poses)
+    // The mission software finds these poses at the end of the planner's
+    // queue, keeps the queue and marks the waypoints before them done.
+    for (size_t i = static_cast<size_t>(first); i < waypoint_queue_.poses.size(); ++i)
     {
         geometry_msgs::msg::PoseStamped stamped;
         stamped.header.frame_id = frame;
-        stamped.pose = pose;
+        stamped.pose = waypoint_queue_.poses[i];
         goal.poses.push_back(stamped);
     }
     const int count = static_cast<int>(goal.poses.size());
