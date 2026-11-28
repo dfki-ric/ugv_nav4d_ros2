@@ -14,7 +14,8 @@ The topic selection is regex-based: everything under the planner and
 follow-path namespaces plus TF, /rosout and the robot-specific pose/command
 sources from the extra_topics parameter (default /cmd_vel, /odom; set the
 robot's real cmd_vel/odometry topics in the config, e.g. for Artemis 2
-['/artemis2/cmd_vel', '/artemis2/odometry', '/artemis2/rko_lio/odom']). The input
+['/artemis2/cmd_vel', '/artemis2/odometry', '/artemis2/rko_lio/odom']) and whole
+namespaces from the extra_regex parameter. The input
 point cloud is included by default (it is what map bugs need for
 reproduction) and can be disabled via the record_pointcloud parameter
 when disk space is tight.
@@ -59,6 +60,10 @@ class BagRecorder(Node):
         # /rosout. Entries that are empty strings are ignored (YAML cannot
         # express an empty string list; use [''] to record no extra topics).
         self.declare_parameter('extra_topics', DEFAULT_EXTRA_TOPICS)
+        # Regular expression for further topics (whole namespaces, e.g.
+        # '/collision_monitor/.*|/artemis2/mission/.*'), recorded besides the
+        # planner/follower namespaces. Empty: none.
+        self.declare_parameter('extra_regex', '')
 
         self.process = None
         self.bag_path = ''
@@ -120,8 +125,14 @@ class BagRecorder(Node):
         stamp = datetime.datetime.now().strftime('%Y_%m_%d-%H_%M_%S')
         self.bag_path = os.path.join(out_dir, f'nav_{stamp}')
 
-        cmd = ['ros2', 'bag', 'record', '-o', self.bag_path,
-               '--regex', TOPIC_REGEX] + self.explicit_topics()
+        regex = TOPIC_REGEX
+        extra_regex = (self.get_parameter('extra_regex').value or '').strip()
+        if extra_regex:
+            regex += '|' + extra_regex
+        # --include-hidden-topics: the action status / feedback topics
+        # (.../_action/...) are hidden and would be skipped without it
+        cmd = ['ros2', 'bag', 'record', '-o', self.bag_path, '--include-hidden-topics',
+               '--regex', regex] + self.explicit_topics()
         if not self.get_parameter('record_pointcloud').value:
             cmd += ['--exclude-topics',
                     self.get_parameter('pointcloud_topic').value]
