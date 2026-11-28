@@ -1182,7 +1182,33 @@ class FollowPathClient(Node):
                     f'Controller reported success with {self.distance_remaining:.1f} m of '
                     f'path remaining; continuing the segment '
                     f'(auto-continue {self.auto_continue_count}/{self.MAX_AUTO_CONTINUES}).')
-                self.send_current_path(self.trimmed_current_path())
+                # The robot stands within the goal tolerance of the path end,
+                # so the remainder starts next to where it ends: re-sending it
+                # as it is would be reported reached again at once. Split it
+                # at its farthest point like any other loop (split_if_loop).
+                remainder = self.trimmed_current_path()
+                _, label = self.current_item
+                first, label = self.split_if_loop(remainder, label)
+                if first is not remainder:
+                    self.current_item = (first, label)
+                    self.distance_remaining = 0.0
+                    self.send_current_path()
+                else:
+                    self.send_current_path(remainder)
+                return
+            if (self.current_item is not None and
+                    self.distance_remaining > self.FALSE_SUCCESS_REMAINING_M):
+                # Still "reached" with path left after all retries: never
+                # report that as a completed mission.
+                self.current_speed = 0.0
+                self.paused = True
+                self.get_logger().error(
+                    f'Controller keeps reporting success with {self.distance_remaining:.1f} m of '
+                    f'path remaining ({self.MAX_AUTO_CONTINUES} retries); mission retained as paused.')
+                self.publish_status(
+                    MissionStatus.PAUSED,
+                    f'Controller reports the goal reached with {self.distance_remaining:.1f} m of route '
+                    'left; press Resume to continue from the robot position', can_resume=True)
                 return
             self.get_logger().info('Goal completed, sending next if available.')
             self.current_item = None
