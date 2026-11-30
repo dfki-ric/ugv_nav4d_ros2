@@ -43,23 +43,19 @@ repositories:
     type: git
     url: https://github.com/sbpl/sbpl.git
     version: master
-  # fork: upstream master still requires Qt4
-  # (https://github.com/rock-planning/planning-sbpl_spline_primitives/pull/11)
   planning/sbpl_spline_primitives:
     type: git
-    url: https://github.com/pierrewillenbrockdfki/planning-sbpl_spline_primitives.git
-    version: feature/qt4-qt5
+    url: https://github.com/rock-planning/planning-sbpl_spline_primitives.git
+    version: master
   control/trajectory_follower:
     type: git
     url: https://github.com/rock-control/control-trajectory_follower.git
     version: master
-  # branch of https://github.com/dfki-ric/traversability_generator3d/pull/21 until it is merged
   planning/traversability_generator3d:
     type: git
     url: https://github.com/dfki-ric/traversability_generator3d.git
-    version: fix/cgal_dependencies
-  # branch of https://github.com/dfki-ric/ugv_nav4d/pull/40 until it is merged
+    version: main
   planning/ugv_nav4d:
     type: git
     url: https://github.com/dfki-ric/ugv_nav4d.git
-    version: fix/ubuntu26
+    version: main
