@@ -747,6 +747,13 @@ void PathPlannerNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedP
     std::lock_guard<std::recursive_mutex> lock(planner_mutex);
     latest_pointcloud = msg;
     const auto t_mls = std::chrono::steady_clock::now();
+    if (get_parameter("replace_map_on_cloud").as_bool()){
+        // Every cloud is a complete map (e.g. the map of a SLAM, sent again after each
+        // update): start from an empty MLS instead of adding to the previous one. Ground
+        // that the sender has moved or removed since (pose graph correction) is then gone
+        // here too. The initial patch is placed again, under the robot where it is now.
+        initializeMLSMap();
+    }
     got_map = generateMLS();
     RCLCPP_INFO_STREAM(this->get_logger(), "Timing: MLS merge of "
         << msg->width * msg->height << " points took "
@@ -5122,6 +5129,9 @@ void PathPlannerNode::declareParameters(){
 
     declare_parameter("read_pose_from_topic", false, param_desc);
     declare_parameter("load_mls_from_file", false, param_desc);
+    // load_mls_from_file false: true = each cloud on /ugv_nav4d_ros2/pointcloud replaces the
+    // map (the cloud is a complete map), false = each cloud is added to it (single scans)
+    declare_parameter("replace_map_on_cloud", false);
     declare_parameter("mls_file_type", "ply", param_desc);
     declare_parameter("mls_file_path", "default_value", param_desc);
     // Translation applied to a file-loaded map: maps recorded on the robot sit

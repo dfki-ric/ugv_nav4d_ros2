@@ -225,6 +225,21 @@ the first value is negative). A PLY map in the partner frame is loaded with
 (world = `Rz(mls_file_offset_yaw) * (p_file + mls_file_offset)`, computed in
 double precision before the points become float; the yaw is .ply only).
 
+## A map from a point cloud topic
+
+With `load_mls_from_file: false` the map is built from the clouds on
+`/ugv_nav4d_ros2/pointcloud` (launch argument `pointcloud_topic`).
+
+- `replace_map_on_cloud: false` (default): every cloud is added to the MLS.
+  For single scans that add up to a map.
+- `replace_map_on_cloud: true`: every cloud replaces the MLS. For a sender that
+  publishes its complete map again and again, such as a SLAM: after it
+  corrected its poses, the ground it moved is gone here too, and the initial
+  patch (`initialPatchRadius`) is placed again under the robot where it is then.
+
+The traversability map is rebuilt from the robot's position with every cloud
+in both cases.
+
 ## Live obstacle updates on a file-loaded map
 
 With `load_mls_from_file: true` the a-priori map (e.g. a partner's survey PLY)
