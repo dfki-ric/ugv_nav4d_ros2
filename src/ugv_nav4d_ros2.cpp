@@ -5281,6 +5281,7 @@ void PathPlannerNode::declareParameters(){
     declare_parameter("distToGround", 0.0);
     declare_parameter("initialPatchVariance", 0.0001);
     declare_parameter("maxSlope", 0.45);
+    declare_parameter("groundPatchMaxSlope", 0.0);   // rad; 0: maxSlope (see TraversabilityConfig)
     declare_parameter("maxStepHeight", 0.2);
     declare_parameter("minTraversablePercentage", 0.4);
     declare_parameter("robotHeight", 1.7);
@@ -5398,6 +5399,7 @@ void PathPlannerNode::updateParameters(){
 
     traversability_config.gridResolution            = get_parameter("grid_resolution").as_double();
     traversability_config.maxSlope                  = get_parameter("maxSlope").as_double();
+    traversability_config.groundPatchMaxSlope       = get_parameter("groundPatchMaxSlope").as_double();
     traversability_config.maxStepHeight             = get_parameter("maxStepHeight").as_double();
     traversability_config.robotSizeX                = get_parameter("robotSizeX").as_double();
     traversability_config.footprintOffsetX          = get_parameter("footprintOffsetX").as_double();
@@ -5503,6 +5505,7 @@ void PathPlannerNode::updateParametersFromConfigs(
         rclcpp::Parameter("angularCostWeight", mobility.angularCostWeight),
         // Traversability
         rclcpp::Parameter("maxSlope", trav.maxSlope),
+        rclcpp::Parameter("groundPatchMaxSlope", trav.groundPatchMaxSlope),
         rclcpp::Parameter("maxStepHeight", trav.maxStepHeight),
         rclcpp::Parameter("robotSizeX", trav.robotSizeX),
         rclcpp::Parameter("robotSizeY", trav.robotSizeY),
