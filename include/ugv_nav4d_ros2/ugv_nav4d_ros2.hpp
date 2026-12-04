@@ -122,6 +122,8 @@ public:
 private:
     void setupSubscriptions();
     bool updatePoseFromTF();
+    /// a drivable traversability node under the robot (ground_position: where it stands)
+    bool groundUnderRobot(const Eigen::Vector3d& ground_position) const;
     void mapPublishCallback(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
                     std::shared_ptr<std_srvs::srv::Trigger::Response> response);
     void regenerateMapsCallback(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
@@ -531,6 +533,11 @@ private:
     base::samples::RigidBodyState goal_pose_rbs;
 
     bool initial_patch_added;
+    /// replace_map_on_cloud: where the initial patch was placed for the first map. Every rebuilt
+    /// map gets it at that same place; it is not placed again under the robot.
+    bool first_patch_placed = false;
+    bool first_patch_left = false;          // the robot has driven out of the initial patch
+    Eigen::Affine3d first_patch_ground2Mls = Eigen::Affine3d::Identity();
     std::atomic<bool> is_planning;
     bool got_map;
     bool is_configured;
