@@ -858,11 +858,31 @@ void PathPlannerNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedP
                 const double robot_radius = 0.5 * std::hypot(get_parameter("robotSizeX").as_double(),
                                                              get_parameter("robotSizeY").as_double())
                                             + get_parameter("grid_resolution").as_double();
+                // what the map has in the robot's cell instead, for the message: nothing (never
+                // measured), ground at another height, or an obstacle
+                std::ostringstream found;
+                {
+                    const auto& trav = traversability_generator_ptr->getTraversabilityMap();
+                    maps::grid::Index idx;
+                    if (!trav.toGrid(startPosition, idx)){
+                        found << "the robot is outside the map";
+                    } else if (trav.at(idx).empty()){
+                        found << "its cell is empty (not measured, or not reached by the expansion)";
+                    } else {
+                        found << "its cell has";
+                        for (const traversability_generator3d::TravGenNode* node : trav.at(idx)){
+                            found << " [type " << static_cast<int>(node->getUserData().nodeType) << ", "
+                                  << std::showpos << node->getHeight() - startPosition.z() << std::noshowpos
+                                  << " m from the robot's ground]";
+                        }
+                    }
+                }
                 traversability_generator_ptr->setInitialPatch(ground2Mls, robot_radius, patch_ground_tolerance);
                 traversability_generator_ptr->setMLSGrid(mls_map_ptr);      // clears the trav map
                 traversability_generator_ptr->expandAll(startPosition);
                 RCLCPP_WARN_STREAM(this->get_logger(), "No ground under the robot in the new map: patch of the robot's size ("
-                                   << robot_radius << " m radius) added there.");
+                                   << robot_radius << " m radius) added there. Before: " << found.str()
+                                   << " (step height " << get_parameter("maxStepHeight").as_double() << " m).");
             }
             growAroundRobotIfStuck(startPosition);
             RCLCPP_INFO_STREAM(this->get_logger(), "Timing: trav-map expansion took "
