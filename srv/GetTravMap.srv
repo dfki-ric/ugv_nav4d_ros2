@@ -1,0 +1,10 @@
+# The planner's current traversability map, for a client that computes goals on it (area
+# exploration). The map carries its number (map.map_id) and everything needed to rebuild the
+# planner's TravMap3d (grid, nodes, connections).
+# hold: the planner applies no new map until it has planned the next route, or map_hold_timeout
+# has passed, so that the goal computed on this map is planned on this very map.
+bool hold
+---
+bool success
+string message
+ugv_nav4d_ros2/TravMap map

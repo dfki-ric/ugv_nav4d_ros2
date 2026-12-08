@@ -124,7 +124,7 @@ ugv_nav4d_ros2:
     numYawSamples: 12 # yaw checks over the full circle for partial-cell allowed orientations (12 -> 30deg step), offset-independent
     #Trajectory Extension:
     extend_trajectory: true
-    extension_distance: 2.0
+    extension_distance: 1.0     # = the Nav2 goal checker's xy_goal_tolerance (mantle stack_defaults)
     # Goal/waypoint XY snapping: a goal whose cell has no drivable patch is
     # moved to the nearest drivable cell within this radius [m] (ground
     # within goal_snap_z_tolerance [m] of the requested height, requested

@@ -1,0 +1,7 @@
+# A goal chosen on a map handed out by get_trav_map (the area explorer). The next plan to this
+# goal is refused (GOAL_INVALID) if the planner's map is no longer that map.
+uint64 map_id
+geometry_msgs/Point goal
+---
+bool success
+string message

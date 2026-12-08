@@ -78,6 +78,8 @@ rosidl_generate_interfaces("ugv_nav4d_ros2_msgs"
   "srv/DeleteMlsPatches.srv"
   "srv/InspectTraversability.srv"
   "srv/MissionFile.srv"
+  "srv/GetTravMap.srv"
+  "srv/AnnounceGoal.srv"
   "action/SaveMLSMap.action"
   DEPENDENCIES geometry_msgs std_msgs nav_msgs builtin_interfaces
   LIBRARY_NAME ${PROJECT_NAME}

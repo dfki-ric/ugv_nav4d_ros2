@@ -434,6 +434,21 @@ void PathPlannerNode::setupSubscriptions()
             "/ugv_nav4d_ros2/save_mission", std::bind(&PathPlannerNode::saveMissionCallback, this, std::placeholders::_1, std::placeholders::_2));
     load_mission_service = this->create_service<ugv_nav4d_ros2::srv::MissionFile>(
             "/ugv_nav4d_ros2/load_mission", std::bind(&PathPlannerNode::loadMissionCallback, this, std::placeholders::_1, std::placeholders::_2));
+    announce_goal_service = this->create_service<ugv_nav4d_ros2::srv::AnnounceGoal>(
+            "/ugv_nav4d_ros2/announce_goal",
+            [this](const std::shared_ptr<ugv_nav4d_ros2::srv::AnnounceGoal::Request> request,
+                   std::shared_ptr<ugv_nav4d_ros2::srv::AnnounceGoal::Response> response){
+                std::lock_guard<std::recursive_mutex> lock(planner_mutex);
+                announced_goal_set_ = true;
+                announced_goal_time_ = std::chrono::steady_clock::now();
+                announced_goal_map_id_ = request->map_id;
+                announced_goal_ = Eigen::Vector3d(request->goal.x, request->goal.y, request->goal.z);
+                response->success = true;
+                response->message = "goal expected on map " + std::to_string(request->map_id);
+            });
+    get_trav_map_service = this->create_service<ugv_nav4d_ros2::srv::GetTravMap>(
+            "/ugv_nav4d_ros2/get_trav_map", std::bind(&PathPlannerNode::getTravMapCallback, this, std::placeholders::_1, std::placeholders::_2));
+    map_hold_timer_ = this->create_wall_timer(std::chrono::milliseconds(500), [this](){ mapHoldTick(); });
 
     // Orientation inspection: the rviz tool publishes a polygon, the node
     // answers with allowed-orientation wedges for the partially traversable
@@ -745,6 +760,14 @@ void PathPlannerNode::regenerateMapsCallback(
 void PathPlannerNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
 {
     std::lock_guard<std::recursive_mutex> lock(planner_mutex);
+    if (map_hold_){
+        // a goal is being computed (or planned) on the map handed out: keep this cloud for later
+        if (!held_cloud_){
+            RCLCPP_INFO(this->get_logger(), "Map held for the area explorer: new map applied after the next plan.");
+        }
+        held_cloud_ = msg;
+        return;
+    }
     latest_pointcloud = msg;
     const auto t_mls = std::chrono::steady_clock::now();
     if (get_parameter("replace_map_on_cloud").as_bool()){
@@ -841,6 +864,7 @@ void PathPlannerNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedP
                 RCLCPP_WARN_STREAM(this->get_logger(), "No ground under the robot in the new map: patch of the robot's size ("
                                    << robot_radius << " m radius) added there.");
             }
+            growAroundRobotIfStuck(startPosition);
             RCLCPP_INFO_STREAM(this->get_logger(), "Timing: trav-map expansion took "
                 << std::chrono::duration<double>(std::chrono::steady_clock::now() - t_expand).count()
                 << " s.");
@@ -857,7 +881,14 @@ void PathPlannerNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedP
                     : "planner map update took ")
                 << std::chrono::duration<double>(std::chrono::steady_clock::now() - t_env).count()
                 << " s.");
-            validatePendingPath();
+            // Where the robot is along an executing route: the part behind it is not
+            // re-checked (a SLAM correction can move the map under the driven part).
+            if (path_approved && has_pending_path &&
+                (get_parameter("read_pose_from_topic").as_bool() || updatePoseFromTF())){
+                updateLiveRouteProgress();
+            }
+            validatePendingPath(false, true);
+            ++map_id_;
             RCLCPP_INFO(this->get_logger(), "Planner state: Ready");
             publishStatus("Ready");
             if (map_update_callback) {
@@ -890,6 +921,73 @@ bool PathPlannerNode::groundUnderRobot(const Eigen::Vector3d& ground_position) c
         }
     }
     return false;
+}
+
+void PathPlannerNode::growAroundRobotIfStuck(const Eigen::Vector3d& ground_position){
+    if (groundUnderRobot(ground_position)){
+        return;
+    }
+    // The robot stands in an obstacle cell, typically inside the inflated ring next to a wall
+    // (after a map update, or the follower cut a corner). The expansion stops at its own cell and
+    // the map stays empty: no start, no rescue motion, and the explorer sees no drivable ground
+    // at all. Grow the map from points just outside the ring as well, so that the rescue motion
+    // out of the obstacle has somewhere to go.
+    const double ring = 0.5 * std::hypot(get_parameter("robotSizeX").as_double(),
+                                         get_parameter("robotSizeY").as_double())
+                        + 2.0 * get_parameter("grid_resolution").as_double();
+    std::vector<Eigen::Vector3d> seeds;
+    constexpr int kSeeds = 16;
+    for (int k = 0; k < kSeeds; ++k){
+        const double a = 2.0 * M_PI * k / kSeeds;
+        seeds.emplace_back(ground_position + Eigen::Vector3d(ring * std::cos(a), ring * std::sin(a), 0.0));
+    }
+    traversability_generator_ptr->expandAll(seeds);
+    RCLCPP_WARN_STREAM(this->get_logger(), "The robot stands in an obstacle cell: map grown also from " << kSeeds
+                       << " points " << ring << " m around it.");
+}
+
+void PathPlannerNode::getTravMapCallback(const std::shared_ptr<ugv_nav4d_ros2::srv::GetTravMap::Request> request,
+                                         std::shared_ptr<ugv_nav4d_ros2::srv::GetTravMap::Response> response){
+    std::lock_guard<std::recursive_mutex> lock(planner_mutex);
+    if (!request->hold && map_hold_){
+        releaseMapHold("released by the client: no goal on this map");
+    }
+    if (!got_map || !traversability_generator_ptr){
+        response->success = false;
+        response->message = "no map yet";
+        return;
+    }
+    buildTravMapMsg(response->map);
+    response->success = true;
+    if (request->hold){
+        map_hold_ = true;
+        map_hold_since_ = std::chrono::steady_clock::now();
+    }
+    response->message = "map " + std::to_string(map_id_) + ", " + std::to_string(response->map.patches.size()) + " patches"
+                        + (request->hold ? ", held until the next plan" : "");
+    RCLCPP_INFO_STREAM(this->get_logger(), "Trav map handed out: " << response->message << ".");
+}
+
+void PathPlannerNode::releaseMapHold(const char* why){
+    map_hold_ = false;
+    RCLCPP_INFO_STREAM(this->get_logger(), "Map hold released (" << why << ")"
+                       << (held_cloud_ ? "; applying the map held back." : "."));
+}
+
+void PathPlannerNode::mapHoldTick(){
+    std::unique_lock<std::recursive_mutex> lock(planner_mutex, std::try_to_lock);
+    if (!lock.owns_lock()){
+        return;
+    }
+    if (map_hold_ && std::chrono::duration<double>(std::chrono::steady_clock::now() - map_hold_since_).count()
+                     > get_parameter("map_hold_timeout").as_double()){
+        releaseMapHold("timeout, no route planned");
+    }
+    if (!map_hold_ && held_cloud_ && !is_planning){
+        auto cloud = held_cloud_;
+        held_cloud_.reset();
+        cloudCallback(cloud);
+    }
 }
 
 bool PathPlannerNode::updatePoseFromTF(){
@@ -2821,6 +2919,7 @@ void PathPlannerNode::regenerateTravMapCallback(
     body2Ground.translation() = Eigen::Vector3d(0, 0, -get_parameter("distToGround").as_double());
     const auto t_expand = std::chrono::steady_clock::now();
     traversability_generator_ptr->expandAll((body2MLS * body2Ground).translation());
+    growAroundRobotIfStuck((body2MLS * body2Ground).translation());
     RCLCPP_INFO_STREAM(this->get_logger(), "Timing: trav-map re-expansion took "
         << std::chrono::duration<double>(std::chrono::steady_clock::now() - t_expand).count()
         << " s.");
@@ -4352,13 +4451,56 @@ void PathPlannerNode::plan(bool record_mission){
                        << "), time budget " << planner_config.maxTime << " s");
     publishStatus("Planning..." + (goal_snap_note_.empty() ? std::string() : " (" + goal_snap_note_ + ")"));
 
+    // A goal announced by the area explorer was chosen on one map (announce_goal). It is planned
+    // on that map only: if the map has changed since (the hold timed out before this request),
+    // the goal is refused and the explorer chooses again on the current map. An accepted
+    // announcement covers this one plan; later replans to the goal (a dropped route) run on the
+    // map of then. A refused one stays refused (the mission tree's own replans too) until the
+    // next announcement, at most 60 s.
+    bool stale_goal = false;
+    if (announced_goal_set_ &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - announced_goal_time_).count() > 60.0){
+        announced_goal_set_ = false;
+    }
+    if (announced_goal_set_){
+        const Eigen::Vector3d d = goal_pose_rbs.position - announced_goal_;
+        if (d.head<2>().norm() <= 1.0 && std::abs(d.z()) <= 1.0){
+            stale_goal = announced_goal_map_id_ != map_id_;
+            announced_goal_set_ = stale_goal;
+            if (stale_goal){
+                RCLCPP_WARN(this->get_logger(), "Goal refused: it was chosen on map %lu, the planner is on map %lu.",
+                            static_cast<unsigned long>(announced_goal_map_id_), static_cast<unsigned long>(map_id_));
+            }
+        }
+    }
     const auto plan_t0 = std::chrono::steady_clock::now();
-    ugv_nav4d::Planner::PLANNING_RESULT res = planner_ptr->plan(time, start_pose_rbs, goal_pose_rbs, trajectory2D, trajectory3D, dumpOnError, dumpOnSuccess);
+    ugv_nav4d::Planner::PLANNING_RESULT res = stale_goal ? ugv_nav4d::Planner::GOAL_INVALID
+        : planner_ptr->plan(time, start_pose_rbs, goal_pose_rbs, trajectory2D, trajectory3D, dumpOnError, dumpOnSuccess);
     const double plan_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - plan_t0).count();
+    // A robot in an obstacle cell (inside the inflated ring) has a start node since the map is
+    // also grown around it (growAroundRobotIfStuck), but no way out of it: NO_SOLUTION. Report
+    // START_INVALID as without that node, so that the mission tree runs its rescue motion out of
+    // the obstacle instead of giving the goal up.
+    if (res == ugv_nav4d::Planner::NO_SOLUTION && traversability_generator_ptr &&
+        !groundUnderRobot(start_pose_rbs.position - Eigen::Vector3d(0.0, 0.0, get_parameter("distToGround").as_double()))){
+        res = ugv_nav4d::Planner::START_INVALID;
+        RCLCPP_WARN(this->get_logger(), "No route: the robot stands in an obstacle cell; reporting START_INVALID.");
+    }
+    // A solution without a single trajectory segment (a goal-shot that could not be rebuilt
+    // into a trajectory) is no route: published as one, nothing would follow, and the mission
+    // tree waited for a planner result until its timeout (120 s). It is a failure.
+    if (res == ugv_nav4d::Planner::FOUND_SOLUTION && trajectory3D.empty()){
+        res = ugv_nav4d::Planner::NO_SOLUTION;
+        RCLCPP_WARN(this->get_logger(), "The planner found a solution without trajectory segments; "
+                    "reporting NO_SOLUTION.");
+    }
 
     latest_trajectory2D = trajectory2D;
     latest_trajectory3D = trajectory3D;
     latest_planning_result = res;
+    if (map_hold_){
+        releaseMapHold("route planned");
+    }
 
     std::ostringstream result_msg;
     result_msg << planningResultToString(res);
@@ -4397,6 +4539,14 @@ void PathPlannerNode::publishPlannedPath(const std::vector<trajectory_follower::
     path.header.frame_id = world_frame;
 
     nav_msgs::msg::Path path_segment;
+    // Flat route indices of the trajectory-extension poses (goal-tolerance runway for the
+    // controller; not planned, so the route check skips them).
+    std::unordered_set<size_t> extension_indices;
+    auto flat_size = [&](){
+        size_t n = path_segment.poses.size();
+        for (const auto& p : labeled_path_message.paths) n += p.poses.size();
+        return n;
+    };
     std::string label_last;
     std::string label;
     bool first_segment = true;
@@ -4647,7 +4797,9 @@ void PathPlannerNode::publishPlannedPath(const std::vector<trajectory_follower::
                     path.poses.push_back(ext_pose_half);
                     path.poses.push_back(ext_pose_full);
 
+                    extension_indices.insert(flat_size());
                     path_segment.poses.push_back(ext_pose_half);
+                    extension_indices.insert(flat_size());
                     path_segment.poses.push_back(ext_pose_full);
 
                     // Draw the extension distinctly: the controller follows
@@ -4710,6 +4862,7 @@ void PathPlannerNode::publishPlannedPath(const std::vector<trajectory_follower::
     // Hold the path for the execution gate. Anything that plans (or fails to)
     // replaces the pending path, so Execute always sends what RViz shows.
     pending_labeled_path = labeled_path_message;
+    pending_extension_indices_ = extension_indices;
     has_pending_path = found_solution && !labeled_path_message.paths.empty();
     path_approved = false;
     publishPreviewPending();
@@ -5002,7 +5155,7 @@ void PathPlannerNode::clearExecutingPathDisplay(){
     colored_path_publisher->publish(clear_markers);
 }
 
-bool PathPlannerNode::validatePendingPath(bool live_overlay){
+bool PathPlannerNode::validatePendingPath(bool live_overlay, bool skip_driven){
     if (!has_pending_path || !traversability_generator_ptr){
         return false;
     }
@@ -5012,6 +5165,8 @@ bool PathPlannerNode::validatePendingPath(bool live_overlay){
     // counts; obstacles on the driven part or far ahead do not stop it (the
     // far part is re-checked on later ticks as the robot gets there).
     const bool ahead_only = live_overlay && path_approved;
+    // A new map on an executing route: the whole route ahead counts, the driven part not.
+    const size_t first_checked = (skip_driven && path_approved) ? live_route_progress_ : 0;
     const double horizon = ahead_only ? get_parameter("live_map_route_horizon").as_double()
                                       : std::numeric_limits<double>::infinity();
     size_t flat_index = 0;
@@ -5033,6 +5188,8 @@ bool PathPlannerNode::validatePendingPath(bool live_overlay){
                 if (horizon > 0.0 && arc_ahead > horizon){
                     break;
                 }
+            } else if (flat_index < first_checked){
+                continue;
             }
             // A native rescue motion is intentionally allowed to overlap the
             // obstacle/frontier around the stuck robot. Its contract is that
@@ -5042,10 +5199,29 @@ bool PathPlannerNode::validatePendingPath(bool live_overlay){
                  pose_index + 1 != segment.poses.size())){
                 continue;
             }
+            // The extension beyond a goal or reversal point is not driven (it ends within the
+            // goal tolerance) and was never planned: not checked.
+            if (pending_extension_indices_.count(flat_index)){
+                continue;
+            }
             const auto& stamped_pose = segment.poses[pose_index];
             const auto& p = stamped_pose.pose.position;
+            const auto& o = stamped_pose.pose.orientation;
+            const double qn = std::sqrt(o.w * o.w + o.x * o.x + o.y * o.y + o.z * o.z);
+            const bool has_yaw = qn > 1e-6;
+            const double yaw = has_yaw
+                ? base::getYaw(Eigen::Quaterniond(o.w, o.x, o.y, o.z).normalized()) : 0.0;
+            // Why the route is dropped, for the log below.
+            auto reject = [&](const char* why, const traversability_generator3d::TravGenNode* node, double dz){
+                RCLCPP_WARN(this->get_logger(),
+                    "Route dropped at pose %zu (%.2f, %.2f, %.2f) yaw %.0f deg: %s; cell %s, cause %s, dz %.2f m.",
+                    flat_index, p.x, p.y, p.z, yaw * 180.0 / M_PI, why,
+                    node ? nodeTypeName(node->getUserData().nodeType).c_str() : "-",
+                    node ? obstacleCauseName(node->getUserData().obstacleCause).c_str() : "-", dz);
+            };
             maps::grid::Index index;
             if (!map.toGrid(Eigen::Vector3d(p.x, p.y, p.z), index)){
+                reject("off the map", nullptr, 0.0);
                 valid = false;
                 break;
             }
@@ -5055,10 +5231,31 @@ bool PathPlannerNode::validatePendingPath(bool live_overlay){
                 const double dz = std::abs(node->getHeight() - p.z);
                 if (dz < best_dz){ best = node; best_dz = dz; }
             }
-            if (!best || best->getUserData().nodeType == traversability_generator3d::NodeType::OBSTACLE ||
-                best->getUserData().nodeType == traversability_generator3d::NodeType::INFLATED_OBSTACLE){
+            if (!best){
+                reject("no cell", nullptr, 0.0);
                 valid = false;
                 break;
+            }
+            const auto type = best->getUserData().nodeType;
+            if (type == traversability_generator3d::NodeType::OBSTACLE ||
+                type == traversability_generator3d::NodeType::INFLATED_OBSTACLE){
+                reject("obstacle", best, best_dz);
+                valid = false;
+                break;
+            }
+            // Partially traversable: the route is kept only if its heading here
+            // is one of the cell's allowed orientations.
+            if (type == traversability_generator3d::NodeType::PARTIALLY_TRAVERSABLE && has_yaw){
+                const base::Angle heading = base::Angle::fromRad(yaw);
+                bool allowed = false;
+                for (const auto& segment_allowed : best->getUserData().allowedOrientations){
+                    if (segment_allowed.isInside(heading)){ allowed = true; break; }
+                }
+                if (!allowed){
+                    reject("heading not allowed", best, best_dz);
+                    valid = false;
+                    break;
+                }
             }
         }
         if (!valid) break;
@@ -5168,6 +5365,7 @@ void PathPlannerNode::discardPathCallback(const std::shared_ptr<std_srvs::srv::T
     path_approved = false;
     publishPreviewPending();
     pending_labeled_path = ugv_nav4d_ros2::msg::LabeledPathArray();
+    pending_extension_indices_.clear();
     // Clear the preview in RViz as well.
     publishPlannedPath({}, false);
     response->success = true;
@@ -5186,6 +5384,8 @@ void PathPlannerNode::declareParameters(){
     // load_mls_from_file false: true = each cloud on /ugv_nav4d_ros2/pointcloud replaces the
     // map (the cloud is a complete map), false = each cloud is added to it (single scans)
     declare_parameter("replace_map_on_cloud", false);
+    // s a map handed out with hold (get_trav_map) holds new maps back at most
+    declare_parameter("map_hold_timeout", 30.0);
     declare_parameter("mls_file_type", "ply", param_desc);
     declare_parameter("mls_file_path", "default_value", param_desc);
     // Translation applied to a file-loaded map: maps recorded on the robot sit
@@ -5607,6 +5807,7 @@ void PathPlannerNode::configurePlanner(){
         auto startPosition = ground2Mls.translation();
         const auto t_expand = std::chrono::steady_clock::now();
         traversability_generator_ptr->expandAll(startPosition);
+        growAroundRobotIfStuck(startPosition);
         RCLCPP_INFO_STREAM(this->get_logger(), "Timing: trav-map expansion took "
             << std::chrono::duration<double>(std::chrono::steady_clock::now() - t_expand).count()
             << " s.");
@@ -5714,10 +5915,8 @@ bool PathPlannerNode::publishMLSMap(){
     return true;
 }
 
-bool PathPlannerNode::publishTravMap(){
-    const auto t_publish = std::chrono::steady_clock::now();
+void PathPlannerNode::buildTravMapMsg(ugv_nav4d_ros2::msg::TravMap& map_msg){
     const auto& trav_map_3d = traversability_generator_ptr->getTraversabilityMap();
-    ugv_nav4d_ros2::msg::TravMap map_msg;
     map_msg.width = 1;
     map_msg.height = 1;
     map_msg.depth = 1;
@@ -5727,11 +5926,21 @@ bool PathPlannerNode::publishTravMap(){
     double dist_min_x = get_parameter("dist_min_x").as_int();
     double dist_min_y = get_parameter("dist_min_y").as_int();
 
+    // the node behind each patch, for the connections (indices into patches)
+    std::unordered_map<const maps::grid::TraversabilityNodeBase*, uint32_t> patch_index;
+    std::vector<const traversability_generator3d::TravGenNode*> patch_nodes;
     for(const maps::grid::LevelList<traversability_generator3d::TravGenNode *> &l : trav_map_3d)
     {
         for(const traversability_generator3d::TravGenNode *n : l)
         {
             ugv_nav4d_ros2::msg::TravPatch patch_msg;
+            patch_index[n] = static_cast<uint32_t>(map_msg.patches.size());
+            patch_nodes.push_back(n);
+            patch_msg.index_x = n->getIndex().x();
+            patch_msg.index_y = n->getIndex().y();
+            patch_msg.height = n->getHeight();
+            patch_msg.base_type = static_cast<uint8_t>(n->getType());
+            patch_msg.expanded = n->isExpanded();
 
             Eigen::Vector3d position;
             trav_map_3d.fromGrid(n->getIndex(), position, n->getHeight(), false);
@@ -5825,6 +6034,32 @@ bool PathPlannerNode::publishTravMap(){
     }
 
 
+    for (size_t i = 0; i < patch_nodes.size(); ++i){
+        for (const maps::grid::TraversabilityNodeBase* c : patch_nodes[i]->getConnections()){
+            const auto it = patch_index.find(c);
+            if (it != patch_index.end()){
+                map_msg.patches[i].connections.push_back(it->second);
+            }
+        }
+    }
+    map_msg.map_id = map_id_;
+    map_msg.num_cells_x = static_cast<int32_t>(trav_map_3d.getNumCells().x());
+    map_msg.num_cells_y = static_cast<int32_t>(trav_map_3d.getNumCells().y());
+    const Eigen::Affine3d frame(trav_map_3d.getLocalFrame());
+    const Eigen::Quaterniond q(frame.linear());
+    map_msg.local_frame.position.x = frame.translation().x();
+    map_msg.local_frame.position.y = frame.translation().y();
+    map_msg.local_frame.position.z = frame.translation().z();
+    map_msg.local_frame.orientation.x = q.x();
+    map_msg.local_frame.orientation.y = q.y();
+    map_msg.local_frame.orientation.z = q.z();
+    map_msg.local_frame.orientation.w = q.w();
+}
+
+bool PathPlannerNode::publishTravMap(){
+    const auto t_publish = std::chrono::steady_clock::now();
+    ugv_nav4d_ros2::msg::TravMap map_msg;
+    buildTravMapMsg(map_msg);
     if (map_msg.patches.size() == 0){
         RCLCPP_WARN(this->get_logger(), "Cannot publish traversability map: map is empty (it is generated on configure/plan).");
         return false;
@@ -6698,6 +6933,7 @@ void PathPlannerNode::liveMergeRegenerate(){
                                  start_pose.pose.position.z - get_parameter("distToGround").as_double());
     const auto t_expand = std::chrono::steady_clock::now();
     traversability_generator_ptr->expandAll(ground);
+    growAroundRobotIfStuck(ground);
     const double expand_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_expand).count();
     applyForbiddenZones();
     applyLiveOverlay();

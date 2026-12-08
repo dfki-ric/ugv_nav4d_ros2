@@ -2436,21 +2436,28 @@ void OperatorPanel::showEscalation(const QByteArray& json)
         hint = escalationHint(problem);
     }
     const QString tried = obj.value("tried").toString();
+    // "severity": "warning": a notice, nothing for the operator to do (a goal an area explorer
+    // gave up); everything else needs the operator: red
+    const bool notice = obj.value("severity").toString() == "warning";
+    const QString title = notice ? QString("NOTICE") : QString("ESCALATION");
+    escalation_frame_->setStyleSheet(
+        QString("QFrame { background-color: %1; border-radius: 4px; }"
+                "QLabel { color: white; background-color: transparent; }").arg(notice ? "#b26a00" : "#b71c1c"));
     escalation_full_text_ =
-        QString("<h3>ESCALATION: %1%2</h3><p><b>Details:</b> %3</p><p><b>Tried:</b> %4</p>"
+        QString("<h3>%8: %1%2</h3><p><b>Details:</b> %3</p><p><b>Tried:</b> %4</p>"
                 "<p><b>Where:</b> %5</p><p><b>What to do:</b> %6</p><p><b>Raw message:</b><br><tt>%7</tt></p>")
             .arg(problem.toHtmlEscaped(), when,
                  obj.value("details").toString().toHtmlEscaped(),
                  tried.isEmpty() ? QString("nothing (no automatic recovery)") : tried.toHtmlEscaped(),
-                 where, hint.toHtmlEscaped(), QString::fromUtf8(json).toHtmlEscaped());
+                 where, hint.toHtmlEscaped(), QString::fromUtf8(json).toHtmlEscaped(), title);
     escalation_label_->setText(
-        QString("<b style='font-size:16px'>ESCALATION: %1</b>%2<br>"
+        QString("<b style='font-size:16px'>%7: %1</b>%2<br>"
                 "<b>Details:</b> %3<br><b>Tried:</b> %4<br><b>Where:</b> %5<br>"
                 "<b>What to do:</b> %6")
             .arg(problem.toHtmlEscaped(), when,
                  obj.value("details").toString().toHtmlEscaped(),
                  tried.isEmpty() ? QString("nothing (no automatic recovery)") : tried.toHtmlEscaped(),
-                 where, hint.toHtmlEscaped()));
+                 where, hint.toHtmlEscaped(), title));
     escalation_label_->setToolTip(QString::fromUtf8(json));
     escalation_frame_->setVisible(true);
 }

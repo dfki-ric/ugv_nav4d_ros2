@@ -39,6 +39,8 @@
 #include "ugv_nav4d_ros2/srv/delete_forbidden_zone.hpp"
 #include "ugv_nav4d_ros2/srv/inspect_traversability.hpp"
 #include "ugv_nav4d_ros2/srv/mission_file.hpp"
+#include "ugv_nav4d_ros2/srv/get_trav_map.hpp"
+#include "ugv_nav4d_ros2/srv/announce_goal.hpp"
 #include "ugv_nav4d_ros2/srv/set_fill_plane.hpp"
 #include "ugv_nav4d_ros2/srv/delete_mls_patches.hpp"
 #include <set>
@@ -163,8 +165,14 @@ private:
      *  For an executing route only the not-yet-driven part within
      *  live_map_route_horizon is checked, and invalidations are rate-limited
      *  by live_map_invalidate_period (a blocked route is re-checked on later
-     *  ticks). Without it the whole route is checked (unchanged behaviour). */
-    bool validatePendingPath(bool live_overlay = false);
+     *  ticks). Without it the whole route is checked, except
+     *  @p skip_driven: on an executing route the part already driven (before
+     *  the robot's progress along it) is not checked. Used for a new map: a
+     *  SLAM correction or a changed cell behind the robot must not stop it. */
+    bool validatePendingPath(bool live_overlay = false, bool skip_driven = false);
+    /** The robot's cell is no drivable node (it stands in an obstacle, e.g. the inflated ring
+     *  next to a wall): grow the trav map also from points just outside the ring around it. */
+    void growAroundRobotIfStuck(const Eigen::Vector3d& ground_position);
     //Orientation inspection: render allowed-orientation wedges for all
     //partially traversable cells inside an operator-drawn region.
     void inspectOrientationsCallback(const geometry_msgs::msg::PolygonStamped::SharedPtr msg);
@@ -468,6 +476,27 @@ private:
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr replan_current_mission_service;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr recover_out_of_obstacle_service;
     rclcpp::Service<ugv_nav4d_ros2::srv::MissionFile>::SharedPtr save_mission_service;
+    // Area exploration: the map handed out on get_trav_map, and holding SLAM maps back until the
+    // goal computed on it is planned (map_hold_timeout at most).
+    rclcpp::Service<ugv_nav4d_ros2::srv::GetTravMap>::SharedPtr get_trav_map_service;
+    // A goal announced with the id of the map it was chosen on (announce_goal): the next plan to
+    // it is refused if the planner's map has changed since (the hold timed out in between).
+    rclcpp::Service<ugv_nav4d_ros2::srv::AnnounceGoal>::SharedPtr announce_goal_service;
+    bool announced_goal_set_ = false;
+    std::chrono::steady_clock::time_point announced_goal_time_;
+    uint64_t announced_goal_map_id_ = 0;
+    Eigen::Vector3d announced_goal_ = Eigen::Vector3d::Zero();
+    void getTravMapCallback(const std::shared_ptr<ugv_nav4d_ros2::srv::GetTravMap::Request> request,
+                            std::shared_ptr<ugv_nav4d_ros2::srv::GetTravMap::Response> response);
+    void mapHoldTick();
+    /** The traversability map as a message, with everything needed to rebuild the TravMap3d. */
+    void buildTravMapMsg(ugv_nav4d_ros2::msg::TravMap& map_msg);
+    void releaseMapHold(const char* why);
+    uint64_t map_id_ = 0;
+    bool map_hold_ = false;
+    std::chrono::steady_clock::time_point map_hold_since_;
+    sensor_msgs::msg::PointCloud2::SharedPtr held_cloud_;
+    rclcpp::TimerBase::SharedPtr map_hold_timer_;
     rclcpp::Service<ugv_nav4d_ros2::srv::MissionFile>::SharedPtr load_mission_service;
 
     //execution gate: planned paths are only previews until confirmed
@@ -475,6 +504,7 @@ private:
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr execute_path_service;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr discard_path_service;
     ugv_nav4d_ros2::msg::LabeledPathArray pending_labeled_path;
+    std::unordered_set<size_t> pending_extension_indices_; // trajectory-extension poses of the pending path
     //Executing-style rendering of the pending path, held back until Execute
     //promotes it onto the executing display topics.
     nav_msgs::msg::Path pending_display_path;

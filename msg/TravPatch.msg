@@ -19,3 +19,14 @@ float32[] allowed_orientation_widths
 # ObstacleCause numeric values). 0 = NONE (not an obstacle).
 uint8 obstacle_cause
 string obstacle_cause_name
+
+# The patch as a node of the planner's TravMap3d, so that the map can be rebuilt exactly:
+# grid cell, height in the grid frame, maps::grid::TraversabilityNodeBase type (OBSTACLE 0,
+# TRAVERSABLE 1, UNKNOWN 2, HOLE 3, UNSET 4, FRONTIER 5), expanded flag, and the patches this one
+# is connected to (indices into TravMap.patches).
+int32 index_x
+int32 index_y
+float32 height
+uint8 base_type
+bool expanded
+uint32[] connections
