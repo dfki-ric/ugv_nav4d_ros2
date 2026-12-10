@@ -1712,11 +1712,17 @@ void OperatorPanel::updateExecuteEnabled()
     if (mission)
     {
         replan_button_->setEnabled(false);
+        replan_button_->setToolTip("A mission is running: it plans anew by itself.");
         discard_path_button_->setEnabled(false);
     }
     else if (!rebuilding_)
     {
-        replan_button_->setEnabled(true);
+        // a new path planned while driving starts behind the robot and cannot be
+        // started anyway, so replanning waits for a pause or a stop
+        replan_button_->setEnabled(!executing);
+        replan_button_->setToolTip(executing
+            ? "Pause path first, then replan."
+            : "Plan again to the same goal from where the robot is now.");
         // only a planned path that is not driven yet can be discarded
         discard_path_button_->setEnabled(preview_pending_);
     }
