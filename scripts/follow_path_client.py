@@ -67,14 +67,20 @@ class FollowPathClient(Node):
     LEVEL_Z_WINDOW_M = 2.0
     # Resume: a trimmed start farther than this from the robot means stale feedback
     RESUME_START_TOLERANCE_M = 3.0
+    # The planner's extension of each segment (its extension_distance): the
+    # parameter segment_extension, set from the same robot value as the
+    # planner's (mantle: robot.motion.segment_extension). It used to be a
+    # constant of 2.0 m here, which stayed when the planner went to 1.0 m and
+    # to 0.4 m for a small robot: a resume then skipped up to 2.5 m of path as
+    # "only extension". 0.0: the paths have no extension (no resume-skip).
+    #
     # Resume-skip: if the along-path remainder of the current segment is no
-    # more than the trajectory extension (mirrors the planner's
-    # extension_distance) plus slack, everything left is extension stubs the
+    # more than the trajectory extension plus slack, everything left is extension stubs the
     # goal checker would immediately declare reached -- resuming would only
     # creep forward along them. Along-path length (not euclidean distance to
     # the end) so the check is immune to the waypoint pause stopping up to
     # ~0.4 m short of the waypoint.
-    SEGMENT_EXTENSION_M = 2.0
+    SEGMENT_EXTENSION_M = 0.0
     SEGMENT_SKIP_SLACK_M = 0.5
     # Segments ending within this distance of their start (and longer than
     # LOOP_MIN_LENGTH_M) are split in two, see split_if_loop()
@@ -83,18 +89,8 @@ class FollowPathClient(Node):
     # How much more remaining path the controller feedback may report than
     # the skip limit (it lags by up to one control cycle before a stop)
     SEGMENT_SKIP_FEEDBACK_SLACK_M = 3.0
-    # Cusp anticipation: intermediate segments end at a direction change and
-    # carry sacrificial extension stubs; completing them through the goal
-    # checker overshoots the cusp (wide tolerance + braking + handoff
-    # latency). Detect arrival at the TRUE end by closest approach -- exactly
-    # like the accurate waypoint pause -- cancel, and send the next segment.
-    CUSP_AT_RADIUS_M = 0.4
-    CUSP_REACH_MIN_M = 0.8
-    CUSP_RECEDE_M = 0.3
-    # Closest-approach tracker for the cusp advance (per goal; reset on send).
-    cusp_min_dist = None
-    # Robot base frame for the pose lookups (deviation watchdog, cusp
-    # advance, resume trimming); overridden by the robot_frame parameter
+    # Robot base frame for the pose lookups (deviation watchdog, resume
+    # trimming); overridden by the robot_frame parameter
     ROBOT_FRAME = 'base_link'
     # Controller watchdog: a FollowPath goal of a controller_server that
     # crashed (or hangs) never gets a result, so without this the follower
@@ -224,6 +220,10 @@ class FollowPathClient(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.ROBOT_FRAME = self.declare_parameter('robot_frame', self.ROBOT_FRAME).value
+        self.SEGMENT_EXTENSION_M = float(self.declare_parameter('segment_extension', self.SEGMENT_EXTENSION_M).value)
+        self.get_logger().info(
+            f'path segments are extended by {self.SEGMENT_EXTENSION_M:.2f} m (segment_extension)'
+            if self.SEGMENT_EXTENSION_M > 0.0 else 'path segments have no extension (segment_extension 0)')
         self.declare_parameter('max_path_deviation_m', self.MAX_PATH_DEVIATION_M)
         self.declare_parameter('deviation_breaches_to_pause', self.DEVIATION_BREACHES_TO_PAUSE)
         # Live deviation readout for RViz: text + a line from the robot to the
@@ -559,7 +559,6 @@ class FollowPathClient(Node):
         self.goal_finished = False
         self.paused = False
         self.cancel_reason = None
-        self.cusp_min_dist = None
         self.publish_status(
             MissionStatus.EXECUTING,
             f'Executing segment {self.current_segment}/{self.total_segments}: {label}')
@@ -735,8 +734,6 @@ class FollowPathClient(Node):
         ry = tf.transform.translation.y
         rz = tf.transform.translation.z
         if self.check_waypoint_pause(rx, ry, rz):
-            return
-        if self.check_cusp_advance(rx, ry, rz):
             return
         # Same-level poses only: on a route that overlaps itself vertically
         # (ramp, underpass of its own path), the XY-nearest pose can lie on
@@ -934,60 +931,6 @@ class FollowPathClient(Node):
         self.current_speed = 0.0
         self.publish_status(MissionStatus.PAUSED, 'Paused; mission retained')
 
-    def check_cusp_advance(self, rx, ry, rz):
-        """Cancel the current segment and advance to the next one the moment
-        the robot reaches the segment's TRUE end (final pose minus the
-        extension stubs). Only for intermediate, extension-carrying segments:
-        the final segment keeps finishing via the goal checker, and segments
-        without stubs (e.g. before a turn-on-the-spot) are left untouched."""
-        if not self.path_queue:
-            return False  # final segment
-        if self.cancel_in_progress or self.current_goal_handle is None:
-            return False
-        path, _ = self.current_item
-        n = len(path.poses)
-        if n < 4:
-            return False
-        # Extension signature: exactly two trailing gaps of ~half the
-        # extension length each (spline samples are much denser). No
-        # signature means no stubs, so no cusp handling.
-        half = self.SEGMENT_EXTENSION_M * 0.5
-        gap1 = self.pose_distance(path.poses[n - 2], path.poses[n - 1])
-        gap2 = self.pose_distance(path.poses[n - 3], path.poses[n - 2])
-        if not (0.7 * half <= gap1 <= 1.3 * half and 0.7 * half <= gap2 <= 1.3 * half):
-            return False
-        end = path.poses[n - 3].pose.position
-        if abs(end.z - rz) > self.LEVEL_Z_WINDOW_M:
-            return False
-        d = math.hypot(end.x - rx, end.y - ry)
-        if d > self.WAYPOINT_ARM_RADIUS_M:
-            self.cusp_min_dist = None
-            return False
-        seen = self.cusp_min_dist
-        self.cusp_min_dist = d if seen is None else min(seen, d)
-        fire = (d <= self.CUSP_AT_RADIUS_M or
-                (self.cusp_min_dist <= self.CUSP_REACH_MIN_M and
-                 d >= self.cusp_min_dist + self.CUSP_RECEDE_M))
-        if not fire:
-            return False
-        self.get_logger().info(
-            f'Segment end (cusp) reached ({d:.2f} m); canceling and advancing '
-            'to the next segment.')
-        self.cancel_reason = 'advance'
-        self.cancel_in_progress = True
-        cancel_future = self.current_goal_handle.cancel_goal_async()
-        cancel_future.add_done_callback(self.after_cancel_advance)
-        return True
-
-    def after_cancel_advance(self, future):
-        if not self.cancel_in_progress:
-            return  # already finalized via the goal result
-        self.cancel_in_progress = False
-        self.current_speed = 0.0
-        self.get_logger().info('Cusp cancel confirmed; sending next segment.')
-        self.current_item = None
-        self.send_next_path()
-
     def segment_end_reached(self):
         """True if the along-path remainder of the current segment is only
         the trajectory extension (plus slack). The goal checker (tolerance =
@@ -1007,13 +950,16 @@ class FollowPathClient(Node):
         rx = tf.transform.translation.x
         ry = tf.transform.translation.y
         rz = tf.transform.translation.z
-        limit = self.SEGMENT_EXTENSION_M + self.SEGMENT_SKIP_SLACK_M
+        if self.SEGMENT_EXTENSION_M <= 0.0:
+            return False  # paths without extension: nothing that could be skipped
+        # the extension and a little of the path before it, never more than the extension again
+        limit = self.SEGMENT_EXTENSION_M + min(self.SEGMENT_SKIP_SLACK_M, self.SEGMENT_EXTENSION_M)
         # The controller's feedback (remaining path length) must agree: on a
         # route that returns to its start (a loop) the pose nearest the robot
         # at the start is the END of the route, which alone would skip it all.
         # Some slack, as the feedback is from the last cycle before the stop.
         remaining_feedback = float(self.distance_remaining)
-        if remaining_feedback > limit + self.SEGMENT_SKIP_FEEDBACK_SLACK_M:
+        if remaining_feedback > limit + min(self.SEGMENT_SKIP_FEEDBACK_SLACK_M, 2.0 * limit):
             return False
         if remaining_feedback <= 0.0:
             # no feedback yet: ambiguous on a loop if the robot is also at the start
@@ -1237,9 +1183,6 @@ class FollowPathClient(Node):
                     pending = self.pending_labeled_path_msg
                     self.pending_labeled_path_msg = None
                     self.replace_queue_and_send(pending)
-                elif reason == 'advance':
-                    self.current_item = None
-                    self.send_next_path()
                 elif self.paused:
                     self.publish_status(MissionStatus.PAUSED, 'Paused; mission retained')
                 elif reason == 'abort':
@@ -1270,18 +1213,6 @@ class FollowPathClient(Node):
                     f'Goal ended with status {result.status} while a pause was '
                     'pending; treating it as paused.')
                 self.publish_status(MissionStatus.PAUSED, 'Paused; mission retained')
-                return
-            if (self.cancel_in_progress and self.cancel_reason == 'advance'
-                    and self.current_item is not None):
-                # A cusp-advance cancel can race into ABORTED as well; the next
-                # segment is what the operator expects either way.
-                self.cancel_in_progress = False
-                self.current_speed = 0.0
-                self.get_logger().warn(
-                    f'Goal ended with status {result.status} during a cusp '
-                    'advance; continuing with the next segment.')
-                self.current_item = None
-                self.send_next_path()
                 return
             if self.cancel_in_progress and self.pending_labeled_path_msg is not None:
                 # A replace-cancel can likewise race into ABORTED instead of
