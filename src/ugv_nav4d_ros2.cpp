@@ -786,6 +786,18 @@ void PathPlannerNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedP
 
     if (got_map){
 
+        // The first map of a SLAM can arrive a moment before its transform world <- robot does
+        // (the mapper sends both when it has its first scan). Giving up at once left the planner
+        // without a traversability map until the next map, which a SLAM sends only after the
+        // robot has driven: so wait for the transform, up to 3 s. Before the planner is
+        // configured, because that step looks the pose up as well and stops half-way without it
+        // (the path follower's costmap then never got the map).
+        bool have_pose = get_parameter("read_pose_from_topic").as_bool() || updatePoseFromTF();
+        for (int i = 0; !have_pose && i < 30 && rclcpp::ok(); ++i){
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            have_pose = updatePoseFromTF();
+        }
+
         if (!is_configured){
             configurePlanner();
         }
@@ -793,15 +805,7 @@ void PathPlannerNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedP
         if (!is_planning){
             if (!get_parameter("read_pose_from_topic").as_bool())
             {
-                // The first map of a SLAM can arrive a moment before its transform world <- robot
-                // does (the mapper sends both when it has its first scan). Giving up at once left
-                // the planner without a traversability map until the next map, which a SLAM sends
-                // only after the robot has driven: so wait for the transform, up to 3 s.
-                bool have_pose = updatePoseFromTF();
-                for (int i = 0; !have_pose && i < 30 && rclcpp::ok(); ++i){
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                    have_pose = updatePoseFromTF();
-                }
+                have_pose = updatePoseFromTF();
                 if (!have_pose){
                     RCLCPP_ERROR_STREAM(this->get_logger(), "Cannot determine start pose: TF lookup "
                                 << get_parameter("world_frame").as_string() << " <- "
@@ -923,6 +927,14 @@ void PathPlannerNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedP
             publishStatus("Ready");
             if (map_update_callback) {
                 map_update_callback();
+            }
+            if (get_parameter("replace_map_on_cloud").as_bool()){
+                // Each cloud is a whole new map (a SLAM's): show it and hand it to the path
+                // follower's costmap right away. That used to depend on whoever sent the cloud
+                // asking for it afterwards (the publish_maps service); at start that request
+                // could come before this node was reachable, and the path follower then had no
+                // map until the robot had driven far enough for the next one.
+                publishMaps();
             }
         }
         else{
