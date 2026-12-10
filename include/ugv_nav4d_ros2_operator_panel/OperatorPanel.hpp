@@ -13,6 +13,7 @@
 #include <controller_manager_msgs/srv/list_controllers.hpp>
 #include <controller_manager_msgs/srv/switch_controller.hpp>
 #include <nav2_msgs/action/navigate_through_poses.hpp>
+#include <nav2_msgs/action/navigate_to_pose.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <action_msgs/msg/goal_status_array.hpp>
 
@@ -131,7 +132,10 @@ private:
     // The line "Now: ..." and the state line of the Go to pose section.
     void updateModeTexts();
     // A mission of the behaviour tree is running (started here or elsewhere).
-    bool missionActive() const { return bt_goal_active_ || bt_server_goal_active_; }
+    // A mission of the mission tree is running: started from this panel, or by anyone else on
+    // either of the tree's two actions (waypoints: NavigateThroughPoses; one goal:
+    // NavigateToPose, which is what the area explorer and RViz's "2D Goal Pose" send).
+    bool missionActive() const { return bt_goal_active_ || bt_server_goal_active_ || bt_pose_goal_active_; }
     // Sends the queued waypoints from number `first` (0-based) on as one mission.
     void sendBtMission(int first);
     void waitForRecoveryStop(int attempts_remaining);
@@ -349,6 +353,13 @@ private:
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_readiness_sub_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr escalation_sub_;
     rclcpp_action::Client<NavigateThroughPoses>::SharedPtr bt_client_;
+    // The tree's second action, one goal pose. The panel sends none there, but a mission on it
+    // is a mission all the same: it is shown as one, and ABORT MISSION cancels it.
+    using NavigateToPose = nav2_msgs::action::NavigateToPose;
+    rclcpp_action::Client<NavigateToPose>::SharedPtr bt_pose_client_;
+    rclcpp::Subscription<action_msgs::msg::GoalStatusArray>::SharedPtr bt_pose_status_sub_;
+    bool bt_pose_goal_active_{false};
+    QString bt_pose_action_name_{"/navigate_to_pose"};
     rclcpp_action::ClientGoalHandle<NavigateThroughPoses>::SharedPtr bt_goal_handle_;
 };
 

@@ -2564,8 +2564,22 @@ void OperatorPanel::applyBtMission(bool enabled, const QString& action_name)
     bt_goal_handle_.reset();
     bt_goal_active_ = false;
     bt_server_goal_active_ = false;
+    bt_pose_goal_active_ = false;
     bt_server_status_sub_.reset();
+    bt_pose_status_sub_.reset();
     bt_client_.reset();
+    bt_pose_client_.reset();
+    // the single-goal action next to the waypoint action: /navigate_through_poses -> /navigate_to_pose
+    bt_pose_action_name_ = bt_action_name_;
+    if (bt_pose_action_name_.endsWith("navigate_through_poses"))
+    {
+        bt_pose_action_name_.chop(QString("navigate_through_poses").size());
+        bt_pose_action_name_ += "navigate_to_pose";
+    }
+    else
+    {
+        bt_pose_action_name_ = "/navigate_to_pose";
+    }
     if (enabled)
     {
         try
@@ -2604,6 +2618,41 @@ void OperatorPanel::applyBtMission(bool enabled, const QString& action_name)
                         {
                             bt_status_label_->setText(active
                                 ? "Mission (BT): a mission started elsewhere is running"
+                                : "Mission (BT): idle");
+                        }
+                        updateBtButtons();
+                    }, Qt::QueuedConnection);
+                });
+            // the same for missions with one goal pose (area explorer, RViz's "2D Goal Pose")
+            bt_pose_client_ = rclcpp_action::create_client<NavigateToPose>(
+                node_, bt_pose_action_name_.toStdString());
+            bt_pose_status_sub_ = node_->create_subscription<action_msgs::msg::GoalStatusArray>(
+                bt_pose_action_name_.toStdString() + "/_action/status",
+                rclcpp::QoS(1).transient_local().reliable(),
+                [this, guard](const action_msgs::msg::GoalStatusArray::SharedPtr msg)
+                {
+                    if (!guard)
+                    {
+                        return;
+                    }
+                    bool active = false;
+                    for (const auto& status : msg->status_list)
+                    {
+                        active = active
+                            || status.status == action_msgs::msg::GoalStatus::STATUS_ACCEPTED
+                            || status.status == action_msgs::msg::GoalStatus::STATUS_EXECUTING
+                            || status.status == action_msgs::msg::GoalStatus::STATUS_CANCELING;
+                    }
+                    QMetaObject::invokeMethod(this, [this, active]() {
+                        if (active == bt_pose_goal_active_)
+                        {
+                            return;
+                        }
+                        bt_pose_goal_active_ = active;
+                        if (!bt_goal_active_ && !bt_server_goal_active_)
+                        {
+                            bt_status_label_->setText(active
+                                ? "Mission (BT): a mission to one goal pose is running (explorer or 2D Goal Pose)"
                                 : "Mission (BT): idle");
                         }
                         updateBtButtons();
@@ -2659,6 +2708,7 @@ void OperatorPanel::updateBtButtons()
                                "route and driven from \"Go to pose\"."
         : bt_goal_active_ ? "A mission started from this panel is running; abort it first."
         : bt_server_goal_active_ ? "A mission started elsewhere is running; abort it first."
+        : bt_pose_goal_active_ ? "A mission to one goal pose is running (explorer or 2D Goal Pose); abort it first."
         : waypoint_count_ == 0 ? "No waypoints queued. A goal pose is driven from \"Go to pose\"."
         : goal_run ? "\"Go to pose\" is driving a path; stop it first."
         : !readiness_ok ? "Robot is NOT READY (see the readiness list)."
@@ -2916,6 +2966,10 @@ void OperatorPanel::onAbortBtMission()
     // stop, and a stop that does nothing because the panel was not told is worse than a
     // needless one. What the label says is what the panel knows.
     bt_client_->async_cancel_all_goals();
+    if (bt_pose_client_ && bt_pose_client_->action_server_is_ready())
+    {
+        bt_pose_client_->async_cancel_all_goals();      // a mission to one goal pose
+    }
     bt_status_label_->setText(missionActive() ? "Mission (BT): abort requested..."
                                               : "Mission (BT): no mission is running (nothing to abort)");
 }
