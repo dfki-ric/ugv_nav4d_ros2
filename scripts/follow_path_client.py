@@ -988,28 +988,6 @@ class FollowPathClient(Node):
         self.current_item = None
         self.send_next_path()
 
-    def extension_of(self, path):
-        """Length of the planner's extension at the end of a segment, read from the segment itself:
-        the extension is two stubs of equal length (half of the planner's extension_distance each),
-        clearly longer than the spacing of the path before them. 0.0 if the segment has none.
-
-        Not a constant, because the extension differs by robot (0.4 m for a small one, 1 m and more
-        for a large one). With a fixed 2 m here, a resume on a robot with a 0.4 m extension took
-        up to 2.5 m of real path for "only the extension" and skipped it."""
-        n = len(path.poses)
-        if n < 5:
-            return 0.0
-        gap1 = self.pose_distance(path.poses[n - 2], path.poses[n - 1])
-        gap2 = self.pose_distance(path.poses[n - 3], path.poses[n - 2])
-        if gap1 <= 0.0 or gap2 <= 0.0 or not 0.7 <= gap1 / gap2 <= 1.3:
-            return 0.0
-        before = sorted(self.pose_distance(a, b)
-                        for a, b in zip(path.poses[max(0, n - 13):n - 3], path.poses[max(1, n - 12):n - 2]))
-        usual = before[len(before) // 2] if before else 0.0
-        if usual > 0.0 and min(gap1, gap2) < 1.5 * usual:
-            return 0.0      # evenly spaced to the end: no stubs
-        return gap1 + gap2
-
     def segment_end_reached(self):
         """True if the along-path remainder of the current segment is only
         the trajectory extension (plus slack). The goal checker (tolerance =
@@ -1029,17 +1007,13 @@ class FollowPathClient(Node):
         rx = tf.transform.translation.x
         ry = tf.transform.translation.y
         rz = tf.transform.translation.z
-        # only the extension, and a little of the path before it: never more than the extension again
-        extension = self.extension_of(path)
-        if extension <= 0.0:
-            return False    # no extension at this segment's end: nothing that could be skipped
-        limit = extension + min(self.SEGMENT_SKIP_SLACK_M, extension)
+        limit = self.SEGMENT_EXTENSION_M + self.SEGMENT_SKIP_SLACK_M
         # The controller's feedback (remaining path length) must agree: on a
         # route that returns to its start (a loop) the pose nearest the robot
         # at the start is the END of the route, which alone would skip it all.
         # Some slack, as the feedback is from the last cycle before the stop.
         remaining_feedback = float(self.distance_remaining)
-        if remaining_feedback > limit + min(self.SEGMENT_SKIP_FEEDBACK_SLACK_M, 2.0 * limit):
+        if remaining_feedback > limit + self.SEGMENT_SKIP_FEEDBACK_SLACK_M:
             return False
         if remaining_feedback <= 0.0:
             # no feedback yet: ambiguous on a loop if the robot is also at the start
@@ -1062,7 +1036,7 @@ class FollowPathClient(Node):
                 return False
         self.get_logger().info(
             f'Resume: only {remaining:.1f} m of segment left past the robot '
-            f'(<= extension {extension:.1f} m + slack); skipping it.')
+            f'(<= extension {self.SEGMENT_EXTENSION_M} m + slack); skipping it.')
         return True
 
     def resume_callback(self, request, response):
