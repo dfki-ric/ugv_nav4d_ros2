@@ -628,6 +628,12 @@ class FollowPathClient(Node):
 
     def feedback_callback(self, feedback_msg):
         self.controller_contact()
+        # Feedback of a goal that is over or being held is stale: it is still on its way when the
+        # operator stops or pauses, arrives after the ABORTED / PAUSED status, and would put
+        # EXECUTING back as the last (latched) state. The panel then showed "driving" for a
+        # robot that had been stopped (2026-12-10).
+        if self.current_goal_handle is None or self.goal_finished or self.paused:
+            return
         feedback = feedback_msg.feedback
         self.distance_remaining = float(feedback.distance_to_goal)
         self.current_speed = float(feedback.speed)

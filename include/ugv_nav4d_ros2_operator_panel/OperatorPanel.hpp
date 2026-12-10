@@ -128,6 +128,10 @@ private:
     void showEscalation(const QByteArray& json);
     void checkRobotReadinessAge();
     void updateBtButtons();
+    // The line "Now: ..." and the state line of the Go to pose section.
+    void updateModeTexts();
+    // A mission of the behaviour tree is running (started here or elsewhere).
+    bool missionActive() const { return bt_goal_active_ || bt_server_goal_active_; }
     // Sends the queued waypoints from number `first` (0-based) on as one mission.
     void sendBtMission(int first);
     void waitForRecoveryStop(int attempts_remaining);
@@ -303,6 +307,18 @@ private:
     QPushButton* escalation_full_button_{nullptr};
     QString escalation_full_text_;
     QWidget* bt_row_{nullptr};
+    // The two driving sections and what they show (see the constructor)
+    QLabel* now_label_{nullptr};
+    QLabel* goal_state_label_{nullptr};
+    QLabel* mission_hint_label_{nullptr};
+    QPushButton* mission_pause_button_{nullptr};
+    double distance_remaining_{0.0};
+    bool updating_sections_{false};
+    // A mission that ends (abort, failure) cancels the path it was driving, and the path follower
+    // keeps a cancelled path as a pause that Resume path would carry on with, without the
+    // behaviour tree. The panel drops that left-over, so an ended mission is ended.
+    bool mission_was_active_{false};
+    bool drop_mission_pause_{false};
     QPushButton* bt_start_button_{nullptr};
     QPushButton* bt_continue_button_{nullptr};
     QPushButton* bt_abort_button_{nullptr};

@@ -123,7 +123,7 @@ planner parameters (`navigation_controllers` is a comma-separated string there):
 
 ```yaml
 - Class: ugv_nav4d_ros2::ugv_nav4d_ros2_operator_panel::OperatorPanel
-  Name: UGV Nav4D
+  Name: Navigation
   controller_manager: /artemis2/controller_manager
   navigation_controllers: artemis_multi_axles_steering_controller
   cmd_vel_topic: /artemis2/cmd_vel

@@ -46,7 +46,7 @@ void Goal3DTool::onInitialize()
 
     projection_finder_ = std::make_shared<rviz_rendering::ViewportProjectionFinder>();
 
-    setName("3D Goal Pose");
+    setName("Go To Pose");
     updateTopic();
 }
 

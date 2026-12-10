@@ -54,7 +54,7 @@ void Waypoint3DTool::onInitialize()
 
     projection_finder_ = std::make_shared<rviz_rendering::ViewportProjectionFinder>();
 
-    setName("Add 3D Waypoint");
+    setName("Add Mission Waypoint");
     updateTopic();
 }
 

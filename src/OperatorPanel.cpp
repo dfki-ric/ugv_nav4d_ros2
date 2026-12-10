@@ -62,7 +62,10 @@ OperatorPanel::OperatorPanel(QWidget* parent)
         " padding: 2px 6px; }"
         "QSpinBox::up-button, QSpinBox::down-button,"
         "QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {"
-        " width: 24px; }");
+        " width: 24px; }"
+        // section headings: bold and centred
+        "QGroupBox { font-weight: bold; font-size: 15px; margin-top: 16px; padding-top: 8px; }"
+        "QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top center; padding: 0 8px; }");
 
     auto* layout = new QVBoxLayout;
 
@@ -70,12 +73,12 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     // execution AND drops the retained mission (not resumable) — the quick
     // "make the robot hold" control is Pause, pinned at the top. Sized like
     // its row neighbours and placed next to Execute; red conveys the danger.
-    stop_button_ = new QPushButton("Abort mission");
+    stop_button_ = new QPushButton("STOP PATH");
     stop_button_->setStyleSheet(
         "QPushButton { font-weight: bold; background-color: #b71c1c; color: white; }");
     stop_button_->setToolTip(
-        "Cancel execution and DROP the mission (Resume will not work).\n"
-        "For a resumable stop use Pause.");
+        "Stop driving to the goal pose and DROP the path (Resume path will not work).\n"
+        "To hold and carry on later use Pause path.");
 
     status_label_ = new QLabel("(waiting for planner status)");
     status_label_->setWordWrap(true);
@@ -159,22 +162,24 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     controllers_group_->setLayout(controllers_box);
 
     auto* buttons = new QGridLayout;
-    pause_button_ = new QPushButton("Pause");
-    resume_button_ = new QPushButton("Resume current path");
+    pause_button_ = new QPushButton("Pause path");
+    resume_button_ = new QPushButton("Resume path");
     recover_button_ = new QPushButton("Recover from obstacle");
     recover_button_->setStyleSheet(
         "QPushButton { font-weight: bold; background-color: #ef6c00; color: white; padding: 6px; }");
     recover_button_->setToolTip(
         "Safely pause active execution, then use ugv_nav4d's native out-of-obstacle recovery to create an approval-gated rescue trajectory.");
-    replan_button_ = new QPushButton("Replan from robot");
-    execute_path_button_ = new QPushButton("Start new path");
+    replan_button_ = new QPushButton("Replan path");
+    replan_button_->setToolTip("Plan again to the same goal from where the robot is now.");
+    execute_path_button_ = new QPushButton("Start path");
     // The unconditional green made the button look actionable even while
     // setEnabled(false); the :disabled state must override the background.
     execute_path_button_->setStyleSheet(
         "QPushButton { font-weight: bold; background-color: #2e7d32; color: white; }"
         "QPushButton:disabled { background-color: #55605a; color: #b0b0b0; }");
     discard_path_button_ = new QPushButton("Discard path");
-    clear_waypoints_button_ = new QPushButton("Clear waypoints");
+    clear_waypoints_button_ = new QPushButton("Clear mission");
+    clear_waypoints_button_->setToolTip("Remove all queued waypoints.");
     undo_waypoint_button_ = new QPushButton("Undo last waypoint");
     reverse_waypoints_button_ = new QPushButton("Flip route direction");
     reverse_waypoints_button_->setToolTip(
@@ -207,8 +212,7 @@ OperatorPanel::OperatorPanel(QWidget* parent)
         "preview: the last waypoint acts as the goal, earlier ones are visited\n"
         "in order. Execution still requires the Execute button. Works while a\n"
         "mission is executing (preview only).");
-    buttons->addWidget(pause_at_wp_check_, 1, 0, 1, 1);
-    buttons->addWidget(auto_plan_check_, 1, 1, 1, 1);
+    buttons->addWidget(auto_plan_check_, 1, 0, 1, 2);
     // Pause/Resume are NOT in this grid: they live pinned next to STOP at the
     // top of the panel, so they stay reachable without scrolling on small
     // screens (operator request: scrolling mid-mission causes misclicks).
@@ -217,15 +221,10 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     plan_from_button_->setToolTip(
         "Drop every waypoint before WP # (the box to the left), then plan from\n"
         "the current robot pose through WP # and the remaining waypoints.\n"
-        "Produces a preview — confirm with Start new path.");
-    buttons->addWidget(replan_button_, 3, 0, 1, 2);
+        "Produces a preview. Start path (section Go to pose) drives it WITHOUT the\n"
+        "behaviour tree; Start mission drives the queued waypoints with it.");
     // Start (ex-Execute path) lives pinned under Resume at the top of the
     // panel; this grid row keeps the remaining mission-ending pair.
-    buttons->addWidget(stop_button_, 4, 0);
-    buttons->addWidget(discard_path_button_, 4, 1);
-    buttons->addWidget(clear_waypoints_button_, 5, 0);
-    buttons->addWidget(undo_waypoint_button_, 5, 1);
-    buttons->addWidget(reverse_waypoints_button_, 6, 0, 1, 2);
     buttons->addWidget(clear_zones_button_, 7, 0);
     buttons->addWidget(undo_zone_button_, 7, 1);
     buttons->addWidget(save_map_button_, 8, 0);
@@ -234,8 +233,6 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     buttons->addWidget(update_footprint_button_, 9, 1);
     save_mission_button_ = new QPushButton("Save mission");
     load_mission_button_ = new QPushButton("Load mission");
-    buttons->addWidget(save_mission_button_, 10, 0);
-    buttons->addWidget(load_mission_button_, 10, 1);
     calibrate_geometry_button_ = new QPushButton("Calibrate geometry (footprint + height)");
     calibrate_geometry_button_->setToolTip(
         "One-click after-adaptation calibration: measures the footprint via TF\n"
@@ -261,7 +258,7 @@ OperatorPanel::OperatorPanel(QWidget* parent)
         "Deletes all MLS patches inside the last drawn 'Traversable fill (MLS edit)'\n"
         "zone, up to the ceiling. Pure MLS edit: planning is untouched until you\n"
         "click 'Regenerate trav map'. Draw the polygon with the zone tool first.");
-    buttons->addWidget(mls_delete_button_, 15, 0, 1, 1);
+    buttons->addWidget(mls_delete_button_, 15, 0, 1, 2);
     auto* del_row = new QHBoxLayout();
     delete_top_spin_ = new QDoubleSpinBox();
     delete_top_spin_->setRange(0.2, 10.0);
@@ -275,7 +272,7 @@ OperatorPanel::OperatorPanel(QWidget* parent)
         "map. Used by both Delete and Fill.");
     del_row->addWidget(new QLabel("up to"));
     del_row->addWidget(delete_top_spin_);
-    buttons->addLayout(del_row, 15, 1, 1, 1);
+    buttons->addLayout(del_row, 16, 0, 1, 2);
     auto* fill_row = new QHBoxLayout();
     fill_auto_check_ = new QCheckBox("auto");
     fill_auto_check_->setChecked(true);
@@ -312,7 +309,7 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     fill_row->addWidget(fill_roll_spin_);
     fill_row->addWidget(new QLabel("pitch"));
     fill_row->addWidget(fill_pitch_spin_);
-    buttons->addLayout(fill_row, 16, 0, 1, 1);
+    buttons->addLayout(fill_row, 17, 0, 1, 2);
     mls_fill_button_ = new QPushButton("Fill plane");
     mls_fill_button_->setToolTip(
         "Refills the last Traversable zone with synthetic flat ground. With 'auto'\n"
@@ -321,14 +318,14 @@ OperatorPanel::OperatorPanel(QWidget* parent)
         "Pure MLS edit: each click wipes the previous fill and replaces it, so\n"
         "iterate until it lines up with the ground, then click 'Regenerate trav\n"
         "map'. The fit persists in zones and missions.");
-    buttons->addWidget(mls_fill_button_, 16, 1, 1, 1);
+    buttons->addWidget(mls_fill_button_, 18, 0, 1, 2);
     regen_travmap_button_ = new QPushButton("Regenerate trav map (apply MLS edits)");
     regen_travmap_button_->setToolTip(
         "Applies ALL Traversable zone recipes (delete + fill) to the current\n"
         "MLS and rebuilds the traversability map + planner environment.\n"
         "This is the EDITED state. 'Regenerate maps' is the opposite: it\n"
         "reloads the original MLS from source with no edits applied.");
-    buttons->addWidget(regen_travmap_button_, 17, 0, 1, 2);
+    buttons->addWidget(regen_travmap_button_, 19, 0, 1, 2);
     groom_check_ = new QCheckBox("Groom MLS under robot (wheels prove ground)");
     groom_check_->setToolTip(
         "While enabled, the MLS is flattened under the wheel footprint as the\n"
@@ -337,7 +334,7 @@ OperatorPanel::OperatorPanel(QWidget* parent)
         "and a plane tilted like the chassis is filled in. Pure MLS edit:\n"
         "'Regenerate trav map' applies it, 'Save map' keeps it, 'Regenerate\n"
         "maps' discards it.");
-    buttons->addWidget(groom_check_, 18, 0, 1, 1);
+    buttons->addWidget(groom_check_, 20, 0, 1, 2);
     auto* groom_row = new QHBoxLayout();
     groom_top_spin_ = new QDoubleSpinBox();
     groom_top_spin_->setRange(0.2, 5.0);
@@ -365,8 +362,12 @@ OperatorPanel::OperatorPanel(QWidget* parent)
         "Applied when you finish editing; no rebuild.");
     groom_row->addWidget(new QLabel("margin"));
     groom_row->addWidget(groom_margin_spin_);
-    buttons->addLayout(groom_row, 18, 1, 1, 1);
+    buttons->addLayout(groom_row, 21, 0, 1, 2);
     plan_return_button_ = new QPushButton("Plan return");
+    auto* rest_heading = new QLabel("Maps, zones and calibration");
+    rest_heading->setStyleSheet("QLabel { font-weight: bold; font-size: 15px; padding-top: 8px; }");
+    rest_heading->setAlignment(Qt::AlignHCenter);
+    layout->addWidget(rest_heading);
     layout->addLayout(buttons);
 
     auto* return_group = new QGroupBox("Plan return options");
@@ -379,7 +380,6 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     return_layout->addWidget(return_mode_combo_);
     return_layout->addWidget(plan_return_button_);
     return_group->setLayout(return_layout);
-    layout->addWidget(return_group);
 
     // One shared WP # box: sits here beside the delete buttons; the pinned
     // "Plan from WP" button at the top reads the same box.
@@ -388,7 +388,7 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     waypoint_index_spin_->setMaximum(999);
     waypoint_index_spin_->setPrefix("WP ");
     waypoint_index_spin_->setToolTip(
-        "Waypoint number used by Plan from WP (top bar) and the Delete\n"
+        "Waypoint number used by the Delete\n"
         "waypoint / Delete after / Delete before buttons.");
     auto* wp_row = new QHBoxLayout;
     wp_row->addWidget(waypoint_index_spin_);
@@ -404,14 +404,15 @@ OperatorPanel::OperatorPanel(QWidget* parent)
         "Remove every waypoint before WP # (keeps # and later; "
         "remaining renumber from 1).");
     wp_row->addWidget(truncate_before_button_);
-    wp_row->addWidget(new QLabel("Zone #"));
+    auto* zone_row = new QHBoxLayout;
+    zone_row->addWidget(new QLabel("Zone #"));
     zone_index_spin_ = new QSpinBox;
     zone_index_spin_->setMinimum(1);
     zone_index_spin_->setMaximum(999);
-    wp_row->addWidget(zone_index_spin_);
+    zone_row->addWidget(zone_index_spin_);
     delete_zone_button_ = new QPushButton("Delete zone");
-    wp_row->addWidget(delete_zone_button_);
-    layout->addLayout(wp_row);
+    zone_row->addWidget(delete_zone_button_, 1);
+    layout->addLayout(zone_row);
 
     // Assigned only now that every listed widget exists: entries added to this
     // list before their `new` would be frozen as nullptr and silently skip the
@@ -439,53 +440,43 @@ OperatorPanel::OperatorPanel(QWidget* parent)
 
     layout->addStretch();
 
-    // The content outgrew typical screen heights, which also stopped RViz
-    // from shrinking the panel (a panel's minimum size bounds the window).
-    // Everything except the pinned Pause/Resume/Start stack lives in a scroll
-    // area, so the panel can be resized down to roughly that stack alone and
-    // the mission-flow controls never require scrolling (misclick hazard on
-    // small screens). Abort mission (ex-STOP) lives in the grid: it is a
-    // deliberate mission-ending action, not the quick-stop — that is Pause.
+    // The content is taller than a screen, and a panel's minimum size bounds the RViz window:
+    // everything is in one scroll area, with the readiness banner and the two driving sections
+    // at its top.
     auto* content = new QWidget;
     content->setLayout(layout);
     auto* scroll = new QScrollArea;
     scroll->setWidget(content);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
-    // Big, color-coded, pinned, stacked full-width: these are the two
-    // mid-mission controls, so they must be hittable without scrolling or
-    // aiming. Grey when disabled -- a colored-but-dead button invites the
-    // misclicks this stack exists to avoid.
-    pause_button_->setMinimumHeight(52);
-    pause_button_->setStyleSheet(
-        "QPushButton { font-weight: bold; font-size: 16px;"
-        " background-color: #e65100; color: white; padding: 6px; }"
-        "QPushButton:disabled { background-color: #4a4a4a; color: #9e9e9e; }");
-    resume_button_->setMinimumHeight(52);
-    resume_button_->setStyleSheet(
-        "QPushButton { font-weight: bold; font-size: 16px;"
-        " background-color: #2e7d32; color: white; padding: 6px; }"
-        "QPushButton:disabled { background-color: #4a4a4a; color: #9e9e9e; }");
-    // Start (send the reviewed path / resume the retained mission — see
-    // onExecutePath): third member of the pinned stack, blue to read as
-    // "go" without colliding with Resume's green.
-    execute_path_button_->setMinimumHeight(52);
-    execute_path_button_->setStyleSheet(
-        "QPushButton { font-weight: bold; font-size: 16px;"
-        " background-color: #1565c0; color: white; padding: 6px; }"
-        "QPushButton:disabled { background-color: #4a4a4a; color: #9e9e9e; }");
-    // Plan from WP: fourth member of the pinned stack, with its OWN waypoint
-    // spin box (independent of the delete-buttons' WP # box in the scroll area).
-    plan_from_button_->setMinimumHeight(52);
-    plan_from_button_->setStyleSheet(
-        "QPushButton { font-weight: bold; font-size: 16px;"
-        " background-color: #00695c; color: white; padding: 6px; }"
-        "QPushButton:disabled { background-color: #4a4a4a; color: #9e9e9e; }");
+    // The two ways of driving are two framed sections, pinned above the scroll area. Both use the
+    // same grid, so the same kind of button sits in the same cell:
+    //   start (green)   | hold          | carry on after a hold
+    //   end it (red)    | go on anew    | throw the plan away
+    const auto cell = [](QPushButton* button, const char* colour) {
+        button->setMinimumHeight(40);
+        button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        button->setStyleSheet(colour
+            ? QString("QPushButton { font-weight: bold; font-size: 15px; background-color: %1; color: white; padding: 4px; }"
+                      "QPushButton:disabled { background-color: #4a4a4a; color: #9e9e9e; }").arg(colour)
+            : QString("QPushButton { font-size: 15px; padding: 4px; }"));
+    };
+    const char* const green = "#2e7d32";
+    const char* const orange = "#e65100";
+    const char* const blue = "#1565c0";
+    const char* const red = "#b71c1c";
+    cell(execute_path_button_, green);
+    cell(pause_button_, orange);
+    cell(resume_button_, blue);
+    cell(stop_button_, red);
+    cell(replan_button_, nullptr);
+    cell(discard_path_button_, nullptr);
+    plan_from_button_->setMinimumHeight(38);
     plan_from_spin_ = new QSpinBox;
     plan_from_spin_->setMinimum(1);
     plan_from_spin_->setMaximum(999);
     plan_from_spin_->setPrefix("WP ");
-    plan_from_spin_->setMinimumHeight(52);
+    plan_from_spin_->setMinimumHeight(38);
     plan_from_spin_->setToolTip("Waypoint number Plan from WP starts at.");
     auto* plan_from_row = new QHBoxLayout;
     plan_from_row->setContentsMargins(0, 0, 0, 0);
@@ -543,52 +534,113 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     escalation_layout->addLayout(escalation_buttons);
     escalation_frame_->setLayout(escalation_layout);
     escalation_frame_->setVisible(false);
-    bt_row_ = new QWidget;
-    auto* bt_layout = new QGridLayout;
-    bt_layout->setContentsMargins(0, 0, 0, 0);
-    bt_layout->setSpacing(2);
-    bt_start_button_ = new QPushButton("Start mission (BT)");
-    bt_start_button_->setMinimumHeight(44);
-    bt_start_button_->setStyleSheet(
-        "QPushButton { font-weight: bold; font-size: 15px; background-color: #2e7d32; color: white; }"
-        "QPushButton:disabled { background-color: #4a4a4a; color: #9e9e9e; }");
-    bt_continue_button_ = new QPushButton("Continue mission (BT)");
-    bt_continue_button_->setMinimumHeight(44);
-    bt_continue_button_->setStyleSheet(
-        "QPushButton { font-weight: bold; font-size: 15px; background-color: #1565c0; color: white; }"
-        "QPushButton:disabled { background-color: #4a4a4a; color: #9e9e9e; }");
-    bt_abort_button_ = new QPushButton("Abort mission (BT)");
-    bt_abort_button_->setMinimumHeight(44);
-    bt_abort_button_->setStyleSheet(
-        "QPushButton { font-weight: bold; font-size: 15px; background-color: #b71c1c; color: white; }"
-        "QPushButton:disabled { background-color: #4a4a4a; color: #9e9e9e; }");
+    now_label_ = new QLabel("Now: Idle.");
+    now_label_->setWordWrap(true);
+    now_label_->setStyleSheet("QLabel { font-weight: bold; font-size: 15px; padding: 3px; }");
+
+    // ---- Go to pose: one goal, one path, driven directly by the path follower
+    auto* goal_group = new QGroupBox("Go to pose");
+    auto* goal_box = new QVBoxLayout;
+    goal_box->setContentsMargins(6, 4, 6, 6);
+    goal_box->setSpacing(3);
+    auto* goal_tool_label = new QLabel("Tool \"Go To Pose\": click a goal. One path, driven directly.");
+    goal_tool_label->setWordWrap(true);
+    goal_state_label_ = new QLabel("Path: none.");
+    goal_state_label_->setWordWrap(true);
+    auto* goal_grid = new QGridLayout;
+    goal_grid->setSpacing(3);
+    goal_grid->addWidget(execute_path_button_, 0, 0);
+    goal_grid->addWidget(pause_button_, 0, 1);
+    goal_grid->addWidget(resume_button_, 0, 2);
+    goal_grid->addWidget(stop_button_, 1, 0);
+    goal_grid->addWidget(replan_button_, 1, 1);
+    goal_grid->addWidget(discard_path_button_, 1, 2);
+    goal_box->addWidget(goal_tool_label);
+    goal_box->addWidget(goal_state_label_);
+    goal_box->addLayout(goal_grid);
+    goal_group->setLayout(goal_box);
+
+    // ---- Mission (behaviour tree): the queued waypoints as one mission
+    bt_row_ = new QGroupBox("Mission (behaviour tree)");
+    auto* bt_box = new QVBoxLayout;
+    bt_box->setContentsMargins(6, 4, 6, 6);
+    bt_box->setSpacing(3);
+    auto* mission_tool_label = new QLabel(
+        "Tool \"Add Mission Waypoint\": queue waypoints, then start. The mission handles blocked paths by itself.");
+    mission_tool_label->setWordWrap(true);
+    bt_start_button_ = new QPushButton("Start mission");
+    mission_pause_button_ = new QPushButton("Pause mission");
+    mission_pause_button_->setToolTip(
+        "Hold the path the mission is driving right now. The mission stays alive;\n"
+        "Resume mission lets it carry on.");
+    // one \"go on\" button: Resume mission after a pause, Continue mission after an abort or a failure
+    bt_continue_button_ = new QPushButton("Resume mission");
+    bt_abort_button_ = new QPushButton("ABORT MISSION");
     bt_abort_button_->setToolTip("Cancel the running mission: the mission tree halts and the rover stops.");
+    cell(bt_start_button_, green);
+    cell(mission_pause_button_, orange);
+    cell(bt_continue_button_, blue);
+    cell(bt_abort_button_, red);
+    cell(clear_waypoints_button_, nullptr);
+    bt_progress_label_ = new QLabel("Waypoints: none queued");
+    mission_hint_label_ = new QLabel;
+    mission_hint_label_->setWordWrap(true);
     bt_status_label_ = new QLabel("Mission (BT): idle");
     bt_status_label_->setWordWrap(true);
-    bt_progress_label_ = new QLabel("Waypoints: none queued");
+    auto* bt_layout = new QGridLayout;
+    bt_layout->setSpacing(3);
     bt_layout->addWidget(bt_start_button_, 0, 0);
-    bt_layout->addWidget(bt_continue_button_, 0, 1);
-    bt_layout->addWidget(bt_abort_button_, 1, 0, 1, 2);
-    bt_layout->addWidget(bt_progress_label_, 2, 0, 1, 2);
-    bt_layout->addWidget(bt_status_label_, 3, 0, 1, 2);
-    bt_row_->setLayout(bt_layout);
-    bt_row_->setVisible(false);
+    bt_layout->addWidget(mission_pause_button_, 0, 1);
+    bt_layout->addWidget(bt_continue_button_, 0, 2);
+    bt_layout->addWidget(bt_abort_button_, 1, 0);
+    bt_layout->addWidget(clear_waypoints_button_, 1, 2);
+    for (int column = 0; column < 3; ++column)
+    {
+        goal_grid->setColumnStretch(column, 1);
+        bt_layout->setColumnStretch(column, 1);
+    }
+    bt_box->addWidget(mission_tool_label);
+    bt_box->addWidget(bt_progress_label_);
+    bt_box->addWidget(mission_hint_label_);
+    bt_box->addLayout(bt_layout);
+    bt_box->addWidget(bt_status_label_);
+    bt_row_->setLayout(bt_box);
+
+    // ---- Mission waypoints: everything that edits the queue, first thing in the scroll area
+    auto* waypoints_group = new QGroupBox("Mission waypoints");
+    auto* waypoints_box = new QVBoxLayout;
+    auto* waypoint_edit_row = new QHBoxLayout;
+    waypoint_edit_row->addWidget(undo_waypoint_button_);
+    waypoint_edit_row->addWidget(reverse_waypoints_button_);
+    auto* mission_file_row = new QHBoxLayout;
+    mission_file_row->addWidget(save_mission_button_);
+    mission_file_row->addWidget(load_mission_button_);
+    waypoints_box->addLayout(waypoint_edit_row);
+    waypoints_box->addLayout(wp_row);
+    waypoints_box->addLayout(plan_from_row);
+    waypoints_box->addWidget(pause_at_wp_check_);
+    waypoints_box->addLayout(mission_file_row);
+    waypoints_box->addWidget(return_group);
+    waypoints_group->setLayout(waypoints_box);
+    layout->insertWidget(0, waypoints_group);
+
     pause_resume_row->addWidget(robot_ready_label_);
     pause_resume_row->addWidget(robot_ready_reasons_label_);
     pause_resume_row->addWidget(escalation_frame_);
+    pause_resume_row->addWidget(now_label_);
+    pause_resume_row->addWidget(goal_group);
     pause_resume_row->addWidget(bt_row_);
-    pause_resume_row->addWidget(pause_button_);
-    pause_resume_row->addWidget(resume_button_);
-    pause_resume_row->addWidget(execute_path_button_);
-    pause_resume_row->addLayout(plan_from_row);
+    // The whole panel scrolls as one (operator request, 2026-12-10): with the two driving sections
+    // pinned, the part below them was left with a strip a few lines high.
+    layout->insertLayout(0, pause_resume_row);
     auto* outer = new QVBoxLayout;
     outer->setContentsMargins(0, 0, 0, 0);
-    outer->addLayout(pause_resume_row);
     outer->addWidget(scroll);
     setLayout(outer);
 
     connect(stop_button_, &QPushButton::clicked, this, &OperatorPanel::onStopExecution);
     connect(pause_button_, &QPushButton::clicked, this, &OperatorPanel::onPauseExecution);
+    connect(mission_pause_button_, &QPushButton::clicked, this, &OperatorPanel::onPauseExecution);
     connect(resume_button_, &QPushButton::clicked, this, &OperatorPanel::onResumeExecution);
     connect(recover_button_, &QPushButton::clicked, this, &OperatorPanel::onRecoverMission);
     connect(replan_button_, &QPushButton::clicked, this, &OperatorPanel::onReplanMission);
@@ -772,7 +824,9 @@ void OperatorPanel::onInitialize()
                 .arg(segment_status)
                 .arg(msg->distance_remaining, 0, 'f', 1);
             QMetaObject::invokeMethod(this, [this, text, state = msg->state,
-                                                   can_resume = msg->can_resume]() {
+                                                   can_resume = msg->can_resume,
+                                                   distance = static_cast<double>(msg->distance_remaining)]() {
+                distance_remaining_ = distance;
                 execution_label_->setText(text);
                 execution_label_->setToolTip(text);
                 execution_state_ = state;
@@ -1603,12 +1657,15 @@ void OperatorPanel::updateExecuteEnabled()
     QString blocking_check;
     const bool health_ok = health_received_ && checkedReadinessOk(&blocking_check);
     const bool resumable = paused && execution_can_resume_;
+    const bool mission = missionActive();
     const bool execute_ok = health_ok && !executing && !rebuilding_ &&
-                            preview_pending_ && route_ready_;
+                            preview_pending_ && route_ready_ && !mission;
     execute_path_button_->setEnabled(execute_ok);
     execute_path_button_->setToolTip(
-        executing
-            ? "A mission is already executing; pause or stop it first."
+        mission
+            ? "A mission is running: its buttons are in the section Mission."
+        : executing
+            ? "A path is already being driven; pause or stop it first."
             : execute_ok
                 ? (resumable
                     ? "Send the NEW path to the controller (Resume would "
@@ -1633,17 +1690,44 @@ void OperatorPanel::updateExecuteEnabled()
     truncate_waypoints_button_->setEnabled(has_waypoints);
     truncate_before_button_->setEnabled(has_waypoints);
 
-    pause_button_->setEnabled(executing);
-    pause_button_->setToolTip(executing
-        ? "Pause the running mission; the remaining route is kept."
-        : "Nothing is executing.");
-    resume_button_->setEnabled(paused && execution_can_resume_);
+    pause_button_->setEnabled(executing && !mission);
+    pause_button_->setToolTip(mission ? "A mission is running: use Pause mission."
+        : executing ? "Hold the robot; the remaining path is kept."
+        : "No path is being driven.");
+    resume_button_->setEnabled(paused && execution_can_resume_ && !mission);
     resume_button_->setToolTip(
-        paused && execution_can_resume_
-            ? "Continue the paused mission from the robot's position."
+        mission ? "A mission is running: use Resume mission."
+        : paused && execution_can_resume_
+            ? "Carry on along the paused path from the robot's position."
             : paused
                 ? "Waiting for the controller to confirm the pause..."
-                : "No paused mission.");
+                : "No paused path.");
+    // STOP PATH, Replan path and Discard path belong to a goal-pose run; a mission has its own
+    // (ABORT MISSION, and it plans anew by itself)
+    stop_button_->setEnabled(!mission);
+    stop_button_->setToolTip(mission
+        ? "A mission is running: use ABORT MISSION."
+        : "Stop driving to the goal pose and DROP the path (Resume path will not work).\n"
+          "To hold and carry on later use Pause path.");
+    if (mission)
+    {
+        replan_button_->setEnabled(false);
+        discard_path_button_->setEnabled(false);
+    }
+    else if (!rebuilding_)
+    {
+        replan_button_->setEnabled(true);
+        // only a planned path that is not driven yet can be discarded
+        discard_path_button_->setEnabled(preview_pending_);
+    }
+    // the Mission section shows the same state (pause / resume of its run)
+    if (!updating_sections_)
+    {
+        updating_sections_ = true;
+        updateBtButtons();
+        updating_sections_ = false;
+    }
+    updateModeTexts();
 }
 
 void OperatorPanel::onDeleteMlsPatches()
@@ -2467,7 +2551,6 @@ void OperatorPanel::applyBtMission(bool enabled, const QString& action_name)
     bt_mission_enabled_ = enabled;
     bt_action_name_ = action_name.trimmed().isEmpty() ? QString("/navigate_through_poses")
                                                       : action_name.trimmed();
-    bt_row_->setVisible(enabled);
     if (!node_)
     {
         return;
@@ -2532,41 +2615,152 @@ void OperatorPanel::applyBtMission(bool enabled, const QString& action_name)
 
 void OperatorPanel::updateBtButtons()
 {
-    if (!bt_start_button_ || !bt_mission_enabled_)
+    if (!bt_start_button_)
     {
         return;
     }
+    const bool executing = execution_state_ == ugv_nav4d_ros2::msg::MissionStatus::EXECUTING;
+    const bool paused = execution_state_ == ugv_nav4d_ros2::msg::MissionStatus::PAUSED;
+    const bool mission = missionActive();
+    if (mission_was_active_ && !mission)
+    {
+        drop_mission_pause_ = true;         // see the header
+    }
+    else if (mission)
+    {
+        drop_mission_pause_ = false;
+    }
+    mission_was_active_ = mission;
+    if (drop_mission_pause_ && paused)
+    {
+        drop_mission_pause_ = false;
+        callTrigger(stop_execution_client_, "Mission ended: dropping the path it was driving");
+    }
+    else if (drop_mission_pause_ && executing)
+    {
+        drop_mission_pause_ = false;        // a new run has started
+    }
+    // a goal-pose run: a path is driven or held, and no mission is behind it
+    const bool goal_run = (executing || paused) && !mission;
     const bool readiness_ok = readiness_topic_.isEmpty() || robot_ready_;
-    const bool start_ok = bt_client_ && !bt_goal_active_ && !bt_server_goal_active_
-        && waypoint_count_ > 0 && readiness_ok;
+    const bool start_ok = bt_mission_enabled_ && bt_client_ && !mission
+        && waypoint_count_ > 0 && readiness_ok && !goal_run;
     // the two can arrive in either order after a queue edit
     const int done = std::min(waypoints_done_, waypoint_count_);
     const int left = waypoint_count_ - done;
     const QString blocked =
-        bt_goal_active_ ? "A mission started from this panel is running; abort it first."
+        !bt_mission_enabled_ ? "No behaviour tree is configured here: queued waypoints are planned as one "
+                               "route and driven from \"Go to pose\"."
+        : bt_goal_active_ ? "A mission started from this panel is running; abort it first."
         : bt_server_goal_active_ ? "A mission started elsewhere is running; abort it first."
-        : waypoint_count_ == 0 ? "Queue waypoints first (Waypoint 3D tool, Load mission or goal import)."
+        : waypoint_count_ == 0 ? "No waypoints queued. A goal pose is driven from \"Go to pose\"."
+        : goal_run ? "\"Go to pose\" is driving a path; stop it first."
         : !readiness_ok ? "Robot is NOT READY (see the readiness list)."
         : QString();
-    bt_start_button_->setText(done > 0 ? "Restart mission (BT)" : "Start mission (BT)");
+    bt_start_button_->setText(done > 0 ? "Restart mission" : "Start mission");
     bt_start_button_->setEnabled(start_ok);
     bt_start_button_->setToolTip(!blocked.isEmpty() ? blocked
         : QString("Send all %1 queued waypoint(s) as one mission to %2, from waypoint 1 "
                   "(the last waypoint is the goal).")
               .arg(waypoint_count_).arg(bt_action_name_));
-    bt_continue_button_->setEnabled(start_ok && done > 0 && left > 0);
-    bt_continue_button_->setToolTip(!blocked.isEmpty() ? blocked
-        : done == 0 ? "No waypoint is done yet; use Start."
-        : left == 0 ? "All waypoints are done; Restart drives the mission again from waypoint 1."
-        : QString("Carry on with waypoint %1: send the %2 waypoint(s) that are not done.")
-              .arg(done + 1).arg(left));
+    // What keeps Start mission grey is written out, not left to a tooltip. While a mission runs
+    // the line is empty: the state line below the buttons says what it does.
+    mission_hint_label_->setText(mission ? QString() : blocked);
+    mission_hint_label_->setVisible(!mission && !blocked.isEmpty());
+
+    mission_pause_button_->setEnabled(mission && executing);
+    mission_pause_button_->setToolTip(mission && executing
+        ? "Hold the path the mission is driving right now. The mission stays alive;\n"
+          "Resume mission lets it carry on."
+        : "No mission is driving.");
+    // One \"go on\" button. Paused mission: Resume mission (the same mission carries on). Mission
+    // ended with waypoints left: Continue mission (a new mission with the waypoints not done).
+    const bool resume_ok = mission && paused && execution_can_resume_;
+    const bool continue_ok = start_ok && done > 0 && left > 0;
+    // a short label, so the three columns keep the same width: from which waypoint it goes on is
+    // in the line "Waypoints: ... next is N" above the buttons
+    bt_continue_button_->setText(!resume_ok && continue_ok ? QString("Continue mission") : QString("Resume mission"));
+    bt_continue_button_->setEnabled(resume_ok || continue_ok);
+    bt_continue_button_->setToolTip(
+        resume_ok ? "The paused mission carries on along its path."
+        : continue_ok ? QString("The last mission ended before all waypoints were reached. Send a new "
+                                "mission with the %1 waypoint(s) that are not done.").arg(left)
+        : mission && paused ? "Waiting for the controller to confirm the pause..."
+        : "Nothing to carry on with: no paused mission, and no mission that ended part-way.");
     bt_progress_label_->setText(
         waypoint_count_ == 0 ? QString("Waypoints: none queued")
         : done == 0 ? QString("Waypoints: %1 queued, none done").arg(waypoint_count_)
         : left == 0 ? QString("Waypoints: all %1 done").arg(waypoint_count_)
         : QString("Waypoints: %1 of %2 done, next is %3")
               .arg(done).arg(waypoint_count_).arg(done + 1));
-    bt_abort_button_->setEnabled(static_cast<bool>(bt_client_));
+    bt_abort_button_->setEnabled(bt_mission_enabled_ && static_cast<bool>(bt_client_));
+    // the Go to pose section is closed while a mission runs
+    if (!updating_sections_)
+    {
+        updating_sections_ = true;
+        updateExecuteEnabled();
+        updating_sections_ = false;
+    }
+    updateModeTexts();
+}
+
+void OperatorPanel::updateModeTexts()
+{
+    if (!now_label_ || !goal_state_label_)
+    {
+        return;
+    }
+    const bool executing = execution_state_ == ugv_nav4d_ros2::msg::MissionStatus::EXECUTING;
+    const bool paused = execution_state_ == ugv_nav4d_ros2::msg::MissionStatus::PAUSED;
+    const bool mission = missionActive();
+    const QString distance = QString("%1 m left").arg(distance_remaining_, 0, 'f', 1);
+    const int done = std::min(waypoints_done_, waypoint_count_);
+    QString now;
+    if (rebuilding_)
+    {
+        now = "Rebuilding maps and planner...";
+    }
+    else if (mission)
+    {
+        const QString where = waypoint_count_ > 0 && done < waypoint_count_
+            ? QString("waypoint %1 of %2").arg(done + 1).arg(waypoint_count_) : QString("running");
+        now = paused ? QString("Mission: paused at %1").arg(where)
+                     : executing ? QString("Mission: %1, %2").arg(where, distance)
+                                 : QString("Mission: %1").arg(where);
+    }
+    else if (executing)
+    {
+        now = QString("Go to pose: driving, %1").arg(distance);
+    }
+    else if (paused)
+    {
+        now = QString("Go to pose: paused, %1").arg(distance);
+    }
+    else if (preview_pending_ && route_ready_)
+    {
+        now = waypoint_count_ > 0
+            ? QString("Idle. A route through %1 waypoint(s) is planned.").arg(waypoint_count_)
+            : QString("Idle. A path to a goal pose is ready.");
+    }
+    else if (waypoint_count_ > 0)
+    {
+        now = done > 0 && done < waypoint_count_
+            ? QString("Idle. Mission ended with %1 of %2 waypoints done.").arg(done).arg(waypoint_count_)
+            : QString("Idle. %1 waypoint(s) queued.").arg(waypoint_count_);
+    }
+    else
+    {
+        now = "Idle.";
+    }
+    now_label_->setText("Now: " + now);
+
+    goal_state_label_->setText(
+        mission ? QString("A mission is running: its buttons are in the section below.")
+        : executing ? QString("Path: driving, %1").arg(distance)
+        : paused ? QString("Path: paused, %1").arg(distance)
+        : preview_pending_ && route_ready_ ? QString("Path: ready. Start path drives it.")
+        : preview_pending_ ? QString("Path: planned, but not valid (see Route risk below).")
+        : QString("Path: none. Click a goal with the tool \"Go To Pose\"."));
 }
 
 void OperatorPanel::onStartBtMission()
@@ -2576,7 +2770,16 @@ void OperatorPanel::onStartBtMission()
 
 void OperatorPanel::onContinueBtMission()
 {
-    sendBtMission(waypoints_done_);
+    // the one \"go on\" button of the Mission section (see updateBtButtons)
+    if (missionActive())
+    {
+        if (execution_state_ == ugv_nav4d_ros2::msg::MissionStatus::PAUSED)
+        {
+            onResumeExecution();        // Resume mission: the paused mission carries on
+        }
+        return;
+    }
+    sendBtMission(waypoints_done_);     // Continue mission: the waypoints that are not done
 }
 
 void OperatorPanel::sendBtMission(int first)
