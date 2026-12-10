@@ -1,10 +1,18 @@
 #! /bin/env python3
+"""Draws the planned path in RViz, coloured by how each segment is driven.
+
+The positions are spheres (with a thin line through them), so the path ends exactly where its last
+pose is. Arrows (tail at the pose, pointing along its heading) are drawn only where the heading
+says something the positions do not: at the start of each segment (cusps, where the driving
+direction flips), at every pose of a point turn (the position stays, the heading rotates), and at
+the final pose."""
 
 import rclpy
 from rclpy.node import Node
-from nav_msgs.msg import Path
+from geometry_msgs.msg import Point
+from std_msgs.msg import ColorRGBA
 from visualization_msgs.msg import Marker, MarkerArray
-from ugv_nav4d_ros2.msg import LabeledPathArray  # Replace with your actual package
+from ugv_nav4d_ros2.msg import LabeledPathArray
 
 LABEL_COLORS = {
     'Forward':   (0.0, 1.0, 0.0, 1.0),  # Green
@@ -12,6 +20,19 @@ LABEL_COLORS = {
     'PointTurn': (0.0, 0.0, 1.0, 1.0),  # Blue
     'Lateral':   (1.0, 1.0, 0.0, 1.0),  # Yellow
 }
+
+SPHERE_DIAMETER = 0.12
+LINE_WIDTH = 0.03
+ARROW_LENGTH = 0.4
+ARROW_SHAFT = 0.08
+ARROW_HEAD = 0.16
+
+
+def _color(rgba):
+    c = ColorRGBA()
+    c.r, c.g, c.b, c.a = rgba
+    return c
+
 
 class CombinedPathArrowPublisher(Node):
     def __init__(self):
@@ -28,54 +49,76 @@ class CombinedPathArrowPublisher(Node):
     def labeled_path_callback(self, msg: LabeledPathArray):
         marker_array = MarkerArray()
 
+        # Delete all previous markers first. An empty message means "clear the path" (planning
+        # failed or the path was discarded); an empty MarkerArray would delete nothing.
+        delete_marker = Marker()
+        delete_marker.action = Marker.DELETEALL
+        if msg.paths:
+            delete_marker.header.frame_id = msg.paths[0].header.frame_id
+        marker_array.markers.append(delete_marker)
         if not msg.paths:
-            # Empty message = "clear the path" (planning failed or path discarded).
-            # An empty MarkerArray would delete nothing, so send an explicit DELETEALL.
-            delete_marker = Marker()
-            delete_marker.action = Marker.DELETEALL
-            marker_array.markers.append(delete_marker)
             self.marker_pub.publish(marker_array)
             self.get_logger().info('Received empty LabeledPathArray; cleared path markers.')
             return
 
-        frame = msg.paths[0].header.frame_id
+        segments = [(p, l) for p, l in zip(msg.paths, msg.labels) if p.poses]
+        # One fixed namespace per kind with unique ids. A namespace per marker made rviz persist
+        # thousands of namespace toggles into every saved config file.
+        for seg_idx, (path, label) in enumerate(segments):
+            color = _color(LABEL_COLORS.get(label, (1.0, 1.0, 1.0, 1.0)))
+            points = [Point(x=ps.pose.position.x, y=ps.pose.position.y, z=ps.pose.position.z)
+                      for ps in path.poses]
 
-        # --- 1. Delete all previous markers ---
-        delete_marker = Marker()
-        delete_marker.action = Marker.DELETEALL
-        delete_marker.header.frame_id = frame
-        marker_array.markers.append(delete_marker)
-        
-        print("Received labels:", list(msg.labels))
+            spheres = Marker()
+            spheres.header = path.header
+            spheres.ns = 'path_points'
+            spheres.id = seg_idx
+            spheres.type = Marker.SPHERE_LIST
+            spheres.action = Marker.ADD
+            spheres.pose.orientation.w = 1.0
+            spheres.scale.x = spheres.scale.y = spheres.scale.z = SPHERE_DIAMETER
+            spheres.color = color
+            spheres.points = points
+            marker_array.markers.append(spheres)
 
-        for seg_idx, (path, label) in enumerate(zip(msg.paths, msg.labels)):
-            if not path.poses:
-                continue
+            if len(points) > 1:
+                line = Marker()
+                line.header = path.header
+                line.ns = 'path_line'
+                line.id = seg_idx
+                line.type = Marker.LINE_STRIP
+                line.action = Marker.ADD
+                line.pose.orientation.w = 1.0
+                line.scale.x = LINE_WIDTH
+                line.color = color
+                line.points = points
+                marker_array.markers.append(line)
 
-            rgba = LABEL_COLORS.get(label, (1.0, 1.0, 1.0, 1.0))
-            for i, pose_stamped in enumerate(path.poses):
-                arrow_marker = Marker()
-                arrow_marker.header = path.header
-                # One FIXED namespace with unique ids. A namespace per arrow
-                # (arrow_<global counter>) made rviz persist thousands of
-                # namespace toggles into every saved config file.
-                arrow_marker.ns = 'path_arrows'
-                arrow_marker.id = seg_idx * 100000 + i
-                arrow_marker.type = Marker.ARROW
-                arrow_marker.action = Marker.ADD
-                arrow_marker.scale.x = 0.4   # shaft length
-                arrow_marker.scale.y = 0.1   # shaft diameter
-                arrow_marker.scale.z = 0.18  # head diameter
-                arrow_marker.color.r, arrow_marker.color.g, arrow_marker.color.b, arrow_marker.color.a = rgba
-                arrow_marker.pose = pose_stamped.pose  # Use position and orientation from path
-                arrow_marker.lifetime.sec = 0
-                arrow_marker.lifetime.nanosec = 0
-                marker_array.markers.append(arrow_marker)
+            last_segment = seg_idx == len(segments) - 1
+            if label == 'PointTurn':
+                arrow_indices = range(len(path.poses))
+            else:
+                arrow_indices = {0} | ({len(path.poses) - 1} if last_segment else set())
+            for i in sorted(arrow_indices):
+                arrow = Marker()
+                arrow.header = path.header
+                arrow.ns = 'path_arrows'
+                arrow.id = seg_idx * 100000 + i
+                arrow.type = Marker.ARROW
+                arrow.action = Marker.ADD
+                arrow.scale.x = ARROW_LENGTH
+                arrow.scale.y = ARROW_SHAFT
+                arrow.scale.z = ARROW_HEAD
+                arrow.color = color
+                arrow.pose = path.poses[i].pose  # tail at the pose, pointing along its heading
+                marker_array.markers.append(arrow)
 
         self.marker_pub.publish(marker_array)
         self.get_logger().info(
-            f'Published {len(marker_array.markers)} markers in MarkerArray. (Legend + Arrows)'
+            f'Published {len(marker_array.markers)} path markers for {len(segments)} segments '
+            f'({", ".join(msg.labels)}).'
         )
+
 
 def main(args=None):
     rclpy.init(args=args)
@@ -83,6 +126,7 @@ def main(args=None):
     rclpy.spin(node)
     node.destroy_node()
     rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()
