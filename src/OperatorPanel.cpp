@@ -2906,9 +2906,12 @@ void OperatorPanel::onAbortBtMission()
         return;
     }
     // All goals: also a mission started elsewhere (CLI, goal import) or
-    // before RViz was restarted
+    // before RViz was restarted. Sent even when this panel knows of no mission: the button is a
+    // stop, and a stop that does nothing because the panel was not told is worse than a
+    // needless one. What the label says is what the panel knows.
     bt_client_->async_cancel_all_goals();
-    bt_status_label_->setText("Mission (BT): abort requested...");
+    bt_status_label_->setText(missionActive() ? "Mission (BT): abort requested..."
+                                              : "Mission (BT): no mission is running (nothing to abort)");
 }
 
 } // namespace ugv_nav4d_ros2_operator_panel
