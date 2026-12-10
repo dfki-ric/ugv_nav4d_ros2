@@ -1,3 +1,4 @@
+#include <thread>
 #include "ugv_nav4d_ros2.hpp"
 #include <unordered_map>
 #include <unordered_set>
@@ -792,10 +793,19 @@ void PathPlannerNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedP
         if (!is_planning){
             if (!get_parameter("read_pose_from_topic").as_bool())
             {
-                if (!updatePoseFromTF()){
+                // The first map of a SLAM can arrive a moment before its transform world <- robot
+                // does (the mapper sends both when it has its first scan). Giving up at once left
+                // the planner without a traversability map until the next map, which a SLAM sends
+                // only after the robot has driven: so wait for the transform, up to 3 s.
+                bool have_pose = updatePoseFromTF();
+                for (int i = 0; !have_pose && i < 30 && rclcpp::ok(); ++i){
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    have_pose = updatePoseFromTF();
+                }
+                if (!have_pose){
                     RCLCPP_ERROR_STREAM(this->get_logger(), "Cannot determine start pose: TF lookup "
                                 << get_parameter("world_frame").as_string() << " <- "
-                                << get_parameter("robot_frame").as_string() << " failed.");
+                                << get_parameter("robot_frame").as_string() << " failed for 3 s.");
                     return;
                 }
             }
