@@ -84,8 +84,8 @@ OperatorPanel::OperatorPanel(QWidget* parent)
     status_label_->setWordWrap(true);
     status_label_->setMaximumHeight(60);
     status_label_->setStyleSheet("QLabel { font-weight: bold; }");
-    layout->addWidget(new QLabel("Planner status:"));
-    layout->addWidget(status_label_);
+    // shown at the top of the panel, under the readiness banner (added there below)
+    auto* status_heading = new QLabel("Planner status:");
 
     execution_label_ = new QLabel("Execution: idle");
     execution_label_->setWordWrap(true);
@@ -626,6 +626,9 @@ OperatorPanel::OperatorPanel(QWidget* parent)
 
     pause_resume_row->addWidget(robot_ready_label_);
     pause_resume_row->addWidget(robot_ready_reasons_label_);
+    // what the planner last did or said: at the top (operator request, 2026-12-10)
+    pause_resume_row->addWidget(status_heading);
+    pause_resume_row->addWidget(status_label_);
     pause_resume_row->addWidget(escalation_frame_);
     pause_resume_row->addWidget(now_label_);
     pause_resume_row->addWidget(goal_group);
@@ -2350,6 +2353,9 @@ QString escalationHint(const QString& problem)
                                       "2D Pose Estimate, then start the mission again."},
         {"LOCALIZATION_CORRECTION", "A large pose correction could not be applied. Let the rover stand "
                                     "for a few seconds; when READY, start the mission again (it replans)."},
+        {"EXPLORATION_STOPPED", "The area exploration stopped and needs a person. Read the details; "
+                                "drive the rover free by joystick or change the area, then start the "
+                                "exploration again."},
         {"MISSION_FAILED", "Route could not be planned or driven after the automatic recoveries. "
                            "Read the details; move or delete the goal/waypoint, edit keep-out zones, or "
                            "drive the rover free by joystick, then start the mission again."},
