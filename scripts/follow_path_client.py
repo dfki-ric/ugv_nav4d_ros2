@@ -209,6 +209,10 @@ class FollowPathClient(Node):
         self.current_segment = 0
         self.total_segments = 0
         self.distance_remaining = 0.0
+        # The path of the running FollowPath goal and the index of the pose the robot has reached
+        # on it, for the remaining distance (path_remaining).
+        self.sent_path = None
+        self.progress_idx = 0
         self.current_speed = 0.0
         self.auto_continue_count = 0
         # Incremented on every goal send. Nav2 terminates a preempted goal as
@@ -462,8 +466,8 @@ class FollowPathClient(Node):
         Resume sends a brand-new FollowPath goal, and the controller searches
         for the robot only within max_robot_pose_search_dist of the path
         start. Re-sending the full segment makes it latch onto a pose behind
-        the robot and briefly drive backwards. The last action feedback's
-        distance_to_goal is the remaining path length, so keep only that much
+        the robot and briefly drive backwards. distance_remaining (path_remaining,
+        at the last feedback) is the remaining path length, so keep only that much
         (plus a short tail so a slightly stale value still overlaps the
         robot). If that start is more than RESUME_START_TOLERANCE_M away from
         the robot (stale feedback), the segment is trimmed at the pose nearest
@@ -533,6 +537,12 @@ class FollowPathClient(Node):
 
         goal_msg = FollowPath.Goal()
         goal_msg.path = path
+        self.sent_path = path
+        self.progress_idx = 0
+        # from the start, not 0 until the first feedback (the status showed "0 m left" then)
+        remaining = self.path_remaining()
+        if remaining is not None:
+            self.distance_remaining = remaining
         goal_msg.controller_id = ''
         goal_msg.goal_checker_id = ''
 
@@ -634,11 +644,63 @@ class FollowPathClient(Node):
         if self.current_goal_handle is None or self.goal_finished or self.paused:
             return
         feedback = feedback_msg.feedback
-        self.distance_remaining = float(feedback.distance_to_goal)
+        # Not the feedback's distance_to_goal: Nav2 (Jazzy) compares the robot pose in the local
+        # costmap's frame (odom) with the path in map without a transform. With SLAM, map and
+        # odom differ, the nearest path pose stays the same and the value is frozen at the whole
+        # segment or at 0 (2026-12-10: 10.0 m for 12 s while driving at 0.5 m/s).
+        remaining = self.path_remaining()
+        if remaining is not None:
+            self.distance_remaining = remaining
         self.current_speed = float(feedback.speed)
         self.publish_status(
             MissionStatus.EXECUTING,
             f'Executing segment {self.current_segment}/{self.total_segments}')
+
+    # path_remaining: how far along the path the nearest pose is searched from the last one, and
+    # how far off the path the robot may be before the whole path is searched again.
+    PROGRESS_WINDOW_M = 3.0
+    PROGRESS_LOST_M = 2.0
+
+    def path_remaining(self):
+        """Path length from the robot to the end of the running goal's path, or None (no path, no
+        TF). The robot is looked up in the path's frame. The nearest pose is searched forward from
+        the last one, within PROGRESS_WINDOW_M of path, so a route that passes its own end or
+        start (a loop) does not jump; only when the robot is farther than PROGRESS_LOST_M from that
+        stretch is the whole path searched (same level preferred)."""
+        path = self.sent_path
+        if path is None or len(path.poses) < 2 or not path.header.frame_id:
+            return None
+        try:
+            tf = self.tf_buffer.lookup_transform(path.header.frame_id, self.ROBOT_FRAME, Time())
+        except Exception:
+            return None
+        rx = tf.transform.translation.x
+        ry = tf.transform.translation.y
+        rz = tf.transform.translation.z
+        poses = path.poses
+
+        def dist(i):
+            p = poses[i].pose.position
+            return math.hypot(p.x - rx, p.y - ry)
+
+        start = min(self.progress_idx, len(poses) - 1)
+        window = [start]
+        along = 0.0
+        for i in range(start + 1, len(poses)):
+            along += self.pose_distance(poses[i - 1], poses[i])
+            if along > self.PROGRESS_WINDOW_M:
+                break
+            window.append(i)
+        nearest = min(window, key=dist)
+        # the robot ahead of the window (a late update): follow the path while it comes closer
+        while nearest + 1 < len(poses) and dist(nearest + 1) <= dist(nearest):
+            nearest += 1
+        if dist(nearest) > self.PROGRESS_LOST_M:
+            candidates = [i for i, p in enumerate(poses)
+                          if abs(p.pose.position.z - rz) <= self.LEVEL_Z_WINDOW_M]
+            nearest = min(candidates or range(len(poses)), key=dist)
+        self.progress_idx = nearest
+        return sum(self.pose_distance(poses[i], poses[i + 1]) for i in range(nearest, len(poses) - 1))
 
     def route_valid_callback(self, msg):
         self.route_valid = bool(msg.data)
@@ -1122,8 +1184,8 @@ class FollowPathClient(Node):
         if result.status == GoalStatus.STATUS_SUCCEEDED:
             # Nav2's goal checker only compares the robot pose against the final
             # goal pose; it fires on any drive-by near the goal (e.g. loop or
-            # self-crossing routes) with most of the path still ahead. The action
-            # feedback's distance_to_goal is remaining PATH LENGTH, so a success
+            # self-crossing routes) with most of the path still ahead.
+            # distance_remaining is the remaining PATH LENGTH, so a success
             # with substantial length left is a false trigger: continue with the
             # trimmed remainder instead of completing the mission.
             if (self.current_item is not None and
