@@ -1,4 +1,4 @@
-#include "JumpToRobotTool.hpp"
+#include "ugv_nav4d_ros2/JumpToRobotTool.hpp"
 
 #include <rviz_common/display_context.hpp>
 #include <rviz_common/frame_manager_iface.hpp>
@@ -6,6 +6,8 @@
 #include <rviz_common/view_controller.hpp>
 #include <rviz_common/view_manager.hpp>
 #include <rviz_common/properties/string_property.hpp>
+
+#include <QTimer>
 
 #include <OgreQuaternion.h>
 #include <OgreVector.h>
@@ -48,22 +50,16 @@ void JumpToRobotTool::activate()
     jumpToRobot();
 
     // A tool stays active once selected; this one is a one-shot action, so
-    // return control on the next update tick (switching inside activate()
+    // return control from the event loop (switching inside activate()
     // would re-enter the tool manager).
-    switch_back_ = true;
+    QTimer::singleShot(0, this, [this]() {
+        auto* tool_manager = context_->getToolManager();
+        tool_manager->setCurrentTool(tool_manager->getDefaultTool());
+    });
 }
 
 void JumpToRobotTool::deactivate()
 {
-}
-
-void JumpToRobotTool::update(float /*wall_dt*/, float /*ros_dt*/)
-{
-    if (switch_back_) {
-        switch_back_ = false;
-        auto* tool_manager = context_->getToolManager();
-        tool_manager->setCurrentTool(tool_manager->getDefaultTool());
-    }
 }
 
 }

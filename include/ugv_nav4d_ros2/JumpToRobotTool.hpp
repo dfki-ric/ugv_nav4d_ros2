@@ -26,13 +26,11 @@ public:
     void onInitialize() override;
     void activate() override;
     void deactivate() override;
-    void update(float wall_dt, float ros_dt) override;
 
 private:
     void jumpToRobot();
 
     rviz_common::properties::StringProperty* frame_property_;
-    bool switch_back_ = false;
 };
 
 }

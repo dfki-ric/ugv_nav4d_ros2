@@ -1,9 +1,9 @@
 #include <thread>
-#include "ugv_nav4d_ros2.hpp"
+#include "ugv_nav4d_ros2/ugv_nav4d_ros2.hpp"
 #include <unordered_map>
 #include <unordered_set>
-#include "util_functions.hpp"
-#include "ply_datum.hpp"
+#include "ugv_nav4d_ros2/util_functions.hpp"
+#include "ugv_nav4d_ros2/ply_datum.hpp"
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 
 #include <pcl/io/ply_io.h>
