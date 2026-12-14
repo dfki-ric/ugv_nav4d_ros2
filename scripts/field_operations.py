@@ -136,9 +136,13 @@ class FieldOperations(Node):
             'event': event,
             **data,
         }
+        path = str(self.get_parameter('mission_audit_file').value)
         try:
-            with open(str(self.get_parameter('mission_audit_file').value),
-                      'a', encoding='utf-8') as stream:
+            # the folder may not exist yet (a fresh robot PC): made here, like a log folder
+            folder = os.path.dirname(path)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            with open(path, 'a', encoding='utf-8') as stream:
                 stream.write(json.dumps(record, sort_keys=True) + '\n')
         except OSError as exc:
             self.get_logger().error(f'Cannot write mission audit: {exc}')
