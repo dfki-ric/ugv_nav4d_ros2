@@ -834,32 +834,20 @@ void PathPlannerNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedP
 
             const double& initial_patch_radius = get_parameter("initialPatchRadius").as_double();
             // The initial patch is only there to get started: ground assumed where the robot
-            // stands when it has no map. With replace_map_on_cloud the map is built anew from
-            // every cloud. The patch is placed once, for the first map, and then stays at that
-            // place in the rebuilt maps; it is never placed again under the robot. It has to
-            // stay for a while: a lidar does not see the ground next to the robot, so the stretch
-            // the robot drives first is in no map until the robot has looked back at it from a
-            // distance. The patch is an assumed plane, and the real ground is not one:
-            //  - where the map has ground of its own (within patch_ground_tolerance of the
-            //    plane), that ground stands and the cell gets no patch. Both in one cell are a
-            //    step, and the start area turned into obstacles;
-            //  - once the robot has left the patch it has seen that ground from outside, and the
-            //    patch is not added any more.
+            // stands when it has no map. It is an assumed plane (the robot's pose at the first
+            // map), and the real ground is not one: where the map has ground of its own (within
+            // patch_ground_tolerance of the plane), that ground stands and the cell gets no patch
+            // (both in one cell are a step, and the start area turned into obstacles).
+            // With replace_map_on_cloud the map is built anew from every cloud, and the patch goes
+            // into the first map only (2026-12-14: re-added to later maps, its plane stood
+            // against the measured terrain). A later map that has no ground under the robot gets
+            // a patch of the same size there instead (below).
             const bool replacing = get_parameter("replace_map_on_cloud").as_bool();
             const double patch_ground_tolerance = replacing ? 1.0 : 0.05;
-            if (replacing && first_patch_placed && !first_patch_left
-                && (ground2Mls.translation() - first_patch_ground2Mls.translation()).head<2>().norm() > initial_patch_radius){
-                first_patch_left = true;
-                RCLCPP_INFO(this->get_logger(), "The robot has left the initial patch: it is not added to the map any more.");
-            }
-
-            if (!initial_patch_added && initial_patch_radius > 0.0 && !first_patch_left){
-                if (!replacing || !first_patch_placed){
-                    first_patch_ground2Mls = ground2Mls;
-                    first_patch_placed = true;
-                    RCLCPP_INFO_STREAM(this->get_logger(), "Initial patch (radius " << initial_patch_radius << " m) added to MLS at the robot position.");
-                }
-                traversability_generator_ptr->setInitialPatch(first_patch_ground2Mls, initial_patch_radius, patch_ground_tolerance);
+            if (!initial_patch_added && initial_patch_radius > 0.0 && !(replacing && first_patch_placed)){
+                first_patch_placed = true;
+                RCLCPP_INFO_STREAM(this->get_logger(), "Initial patch (radius " << initial_patch_radius << " m) added to MLS at the robot position.");
+                traversability_generator_ptr->setInitialPatch(ground2Mls, initial_patch_radius, patch_ground_tolerance);
                 initial_patch_added = true;
             }
 
@@ -868,10 +856,10 @@ void PathPlannerNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedP
             traversability_generator_ptr->expandAll(startPosition);
             if (replacing && initial_patch_radius > 0.0 && !groundUnderRobot(startPosition)){
                 // Nothing drivable under the robot in the rebuilt map (it stands where the
-                // sender's map has no ground): a patch of the robot's size, then expand again.
-                const double robot_radius = 0.5 * std::hypot(get_parameter("robotSizeX").as_double(),
-                                                             get_parameter("robotSizeY").as_double())
-                                            + get_parameter("grid_resolution").as_double();
+                // sender's map has no ground, e.g. a new map before it has driven out of the blind
+                // ring of its lidar): a patch as large as the initial one, under the robot where
+                // it is now, then expand again. A patch of the robot's size (before 2026-12-14)
+                // left the unmeasured ring around it: the robot was an island (START_INVALID).
                 // what the map has in the robot's cell instead, for the message: nothing (never
                 // measured), ground at another height, or an obstacle
                 std::ostringstream found;
@@ -891,11 +879,11 @@ void PathPlannerNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedP
                         }
                     }
                 }
-                traversability_generator_ptr->setInitialPatch(ground2Mls, robot_radius, patch_ground_tolerance);
+                traversability_generator_ptr->setInitialPatch(ground2Mls, initial_patch_radius, patch_ground_tolerance);
                 traversability_generator_ptr->setMLSGrid(mls_map_ptr);      // clears the trav map
                 traversability_generator_ptr->expandAll(startPosition);
-                RCLCPP_WARN_STREAM(this->get_logger(), "No ground under the robot in the new map: patch of the robot's size ("
-                                   << robot_radius << " m radius) added there. Before: " << found.str()
+                RCLCPP_WARN_STREAM(this->get_logger(), "No ground under the robot in the new map: initial-size patch ("
+                                   << initial_patch_radius << " m radius) added there. Before: " << found.str()
                                    << " (step height " << get_parameter("maxStepHeight").as_double() << " m).");
             }
             growAroundRobotIfStuck(startPosition);

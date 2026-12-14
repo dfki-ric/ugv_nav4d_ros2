@@ -565,9 +565,7 @@ private:
     bool initial_patch_added;
     /// replace_map_on_cloud: where the initial patch was placed for the first map. Every rebuilt
     /// map gets it at that same place; it is not placed again under the robot.
-    bool first_patch_placed = false;
-    bool first_patch_left = false;          // the robot has driven out of the initial patch
-    Eigen::Affine3d first_patch_ground2Mls = Eigen::Affine3d::Identity();
+    bool first_patch_placed = false;        // replace_map_on_cloud: the initial patch went into the first map
     std::atomic<bool> is_planning;
     bool got_map;
     bool is_configured;
