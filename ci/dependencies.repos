@@ -34,11 +34,10 @@ repositories:
     type: git
     url: https://github.com/rock-gui/gui-vizkit3d_debug_drawings.git
     version: master
-  # branch of https://github.com/envire/slam-maps/pull/56 until it is merged
   slam/maps:
     type: git
     url: https://github.com/envire/slam-maps.git
-    version: fix/cxx_standard
+    version: master
   planning/sbpl:
     type: git
     url: https://github.com/sbpl/sbpl.git
