@@ -565,7 +565,10 @@ private:
     bool initial_patch_added;
     /// replace_map_on_cloud: where the initial patch was placed for the first map. Every rebuilt
     /// map gets it at that same place; it is not placed again under the robot.
-    bool first_patch_placed = false;        // replace_map_on_cloud: the initial patch went into the first map
+    // replace_map_on_cloud: the patches added so far under a robot that had no ground (ground
+    // pose in the MLS frame, radius), put into every rebuilt map again
+    std::vector<std::pair<Eigen::Affine3d, double>> kept_patches_;
+    static constexpr size_t kMaxKeptPatches = 50;
     std::atomic<bool> is_planning;
     bool got_map;
     bool is_configured;

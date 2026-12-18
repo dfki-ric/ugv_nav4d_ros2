@@ -833,33 +833,40 @@ void PathPlannerNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedP
             Eigen::Affine3d ground2Mls(body2MLS * ground2Body);
 
             const double& initial_patch_radius = get_parameter("initialPatchRadius").as_double();
-            // The initial patch is only there to get started: ground assumed where the robot
-            // stands when it has no map. It is an assumed plane (the robot's pose at the first
-            // map), and the real ground is not one: where the map has ground of its own (within
-            // patch_ground_tolerance of the plane), that ground stands and the cell gets no patch
-            // (both in one cell are a step, and the start area turned into obstacles).
-            // With replace_map_on_cloud the map is built anew from every cloud, and the patch goes
-            // into the first map only (2026-12-14: re-added to later maps, its plane stood
-            // against the measured terrain). A later map that has no ground under the robot gets
-            // a patch of the same size there instead (below).
+            // The patch: assumed flat ground around the robot (radius initialPatchRadius, the
+            // plane of the robot's pose then). It is added only when a map has no drivable ground
+            // under the robot (below), on the first map as on any later one; a robot that stands
+            // on measured ground gets none. Where the map has ground of its own (within
+            // patch_ground_tolerance of the plane) that ground stands and the cell gets no patch
+            // (both in one cell are a step, and the area turned into obstacles).
+            // With replace_map_on_cloud the map is built anew from every cloud. A patch that was
+            // added once stays: it is put into every rebuilt map again, at the place and with the
+            // plane it was added with (kept_patches_), also after the robot has driven away.
+            // Without that a patch was in one map and not in the next: ground the robot had been
+            // given was gone again, routes on it were dropped and the map shrank to what was
+            // measured around the robot (Hunter SE 2026-12-15: 528 -> 85 cells; Artemis 2
+            // 2026-12-18: the patch in two of six maps).
             const bool replacing = get_parameter("replace_map_on_cloud").as_bool();
             const double patch_ground_tolerance = replacing ? 1.0 : 0.05;
-            if (!initial_patch_added && initial_patch_radius > 0.0 && !(replacing && first_patch_placed)){
-                first_patch_placed = true;
-                RCLCPP_INFO_STREAM(this->get_logger(), "Initial patch (radius " << initial_patch_radius << " m) added to MLS at the robot position.");
-                traversability_generator_ptr->setInitialPatch(ground2Mls, initial_patch_radius, patch_ground_tolerance);
-                initial_patch_added = true;
+            if (replacing && !initial_patch_added){
+                for (const auto& kept : kept_patches_){
+                    traversability_generator_ptr->setInitialPatch(kept.first, kept.second, patch_ground_tolerance);
+                }
+                initial_patch_added = true;     // for this rebuilt MLS
             }
 
             auto startPosition = ground2Mls.translation();
             const auto t_expand = std::chrono::steady_clock::now();
             traversability_generator_ptr->expandAll(startPosition);
-            if (replacing && initial_patch_radius > 0.0 && !groundUnderRobot(startPosition)){
-                // Nothing drivable under the robot in the rebuilt map (it stands where the
-                // sender's map has no ground, e.g. a new map before it has driven out of the blind
-                // ring of its lidar): a patch as large as the initial one, under the robot where
-                // it is now, then expand again. A patch of the robot's size (before 2026-12-14)
-                // left the unmeasured ring around it: the robot was an island (START_INVALID).
+            if (initial_patch_radius > 0.0 && !groundUnderRobot(startPosition)){
+                // Nothing drivable under the robot in this map, with the kept patches in it (it
+                // stands where neither the map nor a patch gives it ground, e.g. at the start,
+                // inside the blind ring of its lidar): a patch under the robot where it is now,
+                // then expand again. With replace_map_on_cloud it is kept and goes into the maps
+                // that follow. A kept patch at the same spot (within half a metre) is replaced by
+                // it: that one did not give the robot ground here. A patch of the robot's size
+                // (before 2026-12-14) left the unmeasured ring around it: the robot was an island
+                // (START_INVALID).
                 // what the map has in the robot's cell instead, for the message: nothing (never
                 // measured), ground at another height, or an obstacle
                 std::ostringstream found;
@@ -879,11 +886,23 @@ void PathPlannerNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedP
                         }
                     }
                 }
+                if (replacing){
+                    kept_patches_.erase(std::remove_if(kept_patches_.begin(), kept_patches_.end(),
+                        [&](const std::pair<Eigen::Affine3d, double>& kept){
+                            return (kept.first.translation() - ground2Mls.translation()).head<2>().norm() < 0.5;
+                        }), kept_patches_.end());
+                    kept_patches_.emplace_back(ground2Mls, initial_patch_radius);
+                    if (kept_patches_.size() > kMaxKeptPatches){
+                        kept_patches_.erase(kept_patches_.begin());     // the oldest one
+                    }
+                }
                 traversability_generator_ptr->setInitialPatch(ground2Mls, initial_patch_radius, patch_ground_tolerance);
                 traversability_generator_ptr->setMLSGrid(mls_map_ptr);      // clears the trav map
                 traversability_generator_ptr->expandAll(startPosition);
-                RCLCPP_WARN_STREAM(this->get_logger(), "No ground under the robot in the new map: initial-size patch ("
-                                   << initial_patch_radius << " m radius) added there. Before: " << found.str()
+                RCLCPP_WARN_STREAM(this->get_logger(), "No ground under the robot in the new map: patch ("
+                                   << initial_patch_radius << " m radius) added there"
+                                   << (replacing ? "; " + std::to_string(kept_patches_.size()) + " patch(es) are kept for the maps that follow" : std::string())
+                                   << ". Before: " << found.str()
                                    << " (step height " << get_parameter("maxStepHeight").as_double() << " m).");
             }
             growAroundRobotIfStuck(startPosition);

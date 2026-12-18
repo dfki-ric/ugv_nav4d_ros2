@@ -235,11 +235,13 @@ With `load_mls_from_file: false` the map is built from the clouds on
 - `replace_map_on_cloud: true`: every cloud replaces the MLS. For a sender that
   publishes its complete map again and again, such as a SLAM: after it
   corrected its poses, the ground it moved is gone here too. The initial patch
-  (`initialPatchRadius`) is only there to get started: it goes into the first
-  map only, where the robot stands then, and not into the rebuilt maps after
-  it (its plane, the robot's pose at the start, need not match the measured
-  terrain). If a later map has nothing drivable under the robot, a patch of
-  the same size is placed under the robot where it is then.
+  (`initialPatchRadius`, assumed flat ground around the robot) is added only
+  when a map has nothing drivable under the robot, on the first map as on any
+  later one; a robot standing on measured ground gets none. A patch that was
+  added stays: it is put into every rebuilt map again at its place, also after
+  the robot has driven away. Measured ground wins over a patch, cell by cell
+  (a patch only fills cells without ground of their own within 1 m of its
+  plane).
 
 The traversability map is rebuilt from the robot's position with every cloud
 in both cases.
